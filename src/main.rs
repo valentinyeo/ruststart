@@ -236,6 +236,9 @@ mod win_app {
     const IDM_OPEN_DIR: usize = 1006;
     const IDM_EXIT: usize = 1007;
     const IDM_CAPTURE_WIN: usize = 1008;
+    const IDM_THEME_AUTO: usize = 1009;
+    const IDM_THEME_LIGHT: usize = 1010;
+    const IDM_THEME_DARK: usize = 1011;
 
     const RUSTSTART_MASK_EXTRA: usize = 0x5253_5452;
 
@@ -879,8 +882,16 @@ mod win_app {
             }
         }
 
+        fn resolve_light(&self) -> bool {
+            match self.state.theme.as_str() {
+                "light" => true,
+                "dark" => false,
+                _ => is_light_theme(),
+            }
+        }
+
         fn update_theme_resources(&mut self) {
-            self.light = is_light_theme();
+            self.light = self.resolve_light();
             unsafe {
                 if !self.br_input.is_null() {
                     DeleteObject(self.br_input);
@@ -1062,6 +1073,9 @@ mod win_app {
         }
 
         fn prepare_show(&mut self) -> (HWND, HWND, i32, i32, i32, i32) {
+            if self.resolve_light() != self.light {
+                self.update_theme_resources();
+            }
             self.query.clear();
             self.selected = 0;
             self.scroll_row = 0;
@@ -1531,7 +1545,9 @@ mod win_app {
     }
 
     unsafe fn show_options_menu(hwnd: HWND) {
-        let Some((pos_left, auto)) = with_app(|a| (a.state.position != "center", is_autostart_enabled())) else {
+        let Some((pos_left, theme_mode, auto)) =
+            with_app(|a| (a.state.position != "center", a.state.theme.clone(), is_autostart_enabled()))
+        else {
             return;
         };
         with_app(|a| a.suppress_blur = true);
@@ -1545,6 +1561,13 @@ mod win_app {
             AppendMenuW(menu, MF_STRING | if cap_on { MF_CHECKED } else { 0 }, IDM_CAPTURE_WIN, cap_w.as_ptr());
             let ref_w = to_wide("Refresh App Index (F5)");
             AppendMenuW(menu, MF_STRING, IDM_REFRESH, ref_w.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let ta_w = to_wide("Theme: Auto (Windows)");
+            AppendMenuW(menu, MF_STRING | if theme_mode != "light" && theme_mode != "dark" { MF_CHECKED } else { 0 }, IDM_THEME_AUTO, ta_w.as_ptr());
+            let tl_w = to_wide("Theme: Light");
+            AppendMenuW(menu, MF_STRING | if theme_mode == "light" { MF_CHECKED } else { 0 }, IDM_THEME_LIGHT, tl_w.as_ptr());
+            let td_w = to_wide("Theme: Dark");
+            AppendMenuW(menu, MF_STRING | if theme_mode == "dark" { MF_CHECKED } else { 0 }, IDM_THEME_DARK, td_w.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let pl_w = to_wide("Position: Above Start");
             AppendMenuW(menu, MF_STRING | if pos_left { MF_CHECKED } else { 0 }, IDM_POS_LEFT, pl_w.as_ptr());
@@ -1563,6 +1586,7 @@ mod win_app {
             let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | 0x0100, pt.x, pt.y, 0, hwnd, null()) as usize;
             DestroyMenu(menu);
 
+            let mut repaint_theme = None;
             match cmd {
                 IDM_CAPTURE_WIN => {
                     let prev = CAPTURE_WIN_KEY.load(Ordering::Relaxed);
@@ -1571,6 +1595,19 @@ mod win_app {
                 IDM_REFRESH => {
                     with_app(|a| {
                         spawn_full_index_refresh(a.hwnd, Arc::clone(&a.pending), a.cache_path.clone());
+                    });
+                }
+                IDM_THEME_AUTO | IDM_THEME_LIGHT | IDM_THEME_DARK => {
+                    let next_theme = match cmd {
+                        IDM_THEME_LIGHT => "light",
+                        IDM_THEME_DARK => "dark",
+                        _ => "auto",
+                    };
+                    repaint_theme = with_app(|a| {
+                        a.state.theme = next_theme.to_string();
+                        let _ = a.state.save_atomic(&a.state_path);
+                        a.update_theme_resources();
+                        (a.hwnd, a.edit_hwnd)
                     });
                 }
                 IDM_POS_LEFT => {
@@ -1598,6 +1635,10 @@ mod win_app {
                     PostMessageW(hwnd, WM_DESTROY, 0, 0);
                 }
                 _ => {}
+            }
+            if let Some((mh, eh)) = repaint_theme {
+                InvalidateRect(eh, null(), 1);
+                repaint_hwnd_now(mh);
             }
         }
         with_app(|a| a.suppress_blur = false);
@@ -1956,7 +1997,14 @@ mod win_app {
                 return 0;
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
-                with_app(|a| a.update_theme_resources());
+                let edit_h = with_app(|a| {
+                    a.update_theme_resources();
+                    a.edit_hwnd
+                })
+                .unwrap_or(null_mut());
+                if !edit_h.is_null() {
+                    InvalidateRect(edit_h, null(), 1);
+                }
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }

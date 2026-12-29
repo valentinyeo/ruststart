@@ -20,6 +20,7 @@ pub struct LauncherState {
     pub usage: HashMap<String, UsageRecord>,
     pub position: String,
     pub hotkey: String,
+    pub theme: String,
 }
 
 impl Default for LauncherState {
@@ -29,6 +30,7 @@ impl Default for LauncherState {
             usage: HashMap::new(),
             position: "left".to_string(),
             hotkey: "alt+space".to_string(),
+            theme: "auto".to_string(),
         }
     }
 }
