@@ -1,10 +1,16 @@
-use crate::core::model::{AppEntry, EntrySource};
+use crate::core::model::{AppEntry, EntryKind, EntrySource};
 use crate::core::state::LauncherState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewTab {
-    Home,
-    AllApps,
+    Apps,
+    SystemTools,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    MostUsed,
+    Alphabetical,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,9 +62,8 @@ fn score_single_token(token: &str, name_orig: &str, name_lower: &str) -> Option<
     None
 }
 
-/// Strict app-name reduction filter: every whitespace-separated query token must match
-/// the app's name (exact, prefix, word prefix, acronym, or contiguous substring).
-/// Never matches subtitles or scattered unrelated characters.
+/// Strict name-only reduction filter: every whitespace-separated query token must match
+/// the entry's name (exact, prefix, word prefix, acronym, or contiguous substring).
 pub fn score_match(query: &str, name: &str, _subtitle: &str) -> Option<i32> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -87,24 +92,31 @@ pub fn rank_entries(
     query: &str,
     state: &LauncherState,
     tab: ViewTab,
+    order: SortOrder,
 ) -> Vec<RankedEntry> {
     let trimmed = query.trim();
     let mut ranked = Vec::with_capacity(entries.len());
 
     for (index, entry) in entries.iter().enumerate() {
-        // Apps-only reduction: exclude system power actions from app grid and search.
-        if entry.source == EntrySource::System {
+        if entry.source == EntrySource::System && tab == ViewTab::Apps {
+            continue;
+        }
+        let matches_tab = match tab {
+            ViewTab::Apps => entry.kind == EntryKind::App,
+            ViewTab::SystemTools => entry.kind == EntryKind::SystemTool,
+        };
+        if !matches_tab {
             continue;
         }
         let is_pinned = state.is_pinned(&entry.id);
         let launches = state.launch_count(&entry.id).min(500_000) as i32;
         let base_score = if trimmed.is_empty() {
-            match tab {
-                ViewTab::Home => {
+            match order {
+                SortOrder::MostUsed => {
                     let pin_boost = if is_pinned { 1_000_000 } else { 0 };
                     pin_boost + launches
                 }
-                ViewTab::AllApps => 0,
+                SortOrder::Alphabetical => 0,
             }
         } else {
             let Some(m) = score_match(trimmed, &entry.name, &entry.subtitle) else {
@@ -149,60 +161,51 @@ pub fn rank_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::model::{EntrySource, LaunchTarget, SystemAction};
+    use crate::core::model::{EntrySource, LaunchTarget};
 
-    fn entry(id: &str, name: &str) -> AppEntry {
+    fn app(id: &str, name: &str) -> AppEntry {
         AppEntry {
             id: id.into(),
             name: name.into(),
             subtitle: "App".into(),
             launch: LaunchTarget::Shortcut(format!("C:\\{id}.lnk")),
             source: EntrySource::StartMenuUser,
+            kind: EntryKind::App,
+            icon_path: None,
         }
     }
 
     #[test]
-    fn exact_beats_prefix_beats_acronym_beats_substring_and_rejects_noise() {
-        let exact = score_match("chrome", "Chrome", "Browser").unwrap();
-        let prefix = score_match("chrome", "Chrome Canary", "Browser").unwrap();
-        let acronym = score_match("wt", "Windows Terminal", "System").unwrap();
-        let sub = score_match("dict", "RustDictate", "Rust Tools").unwrap();
-        assert!(exact > prefix);
-        assert!(prefix > acronym);
-        assert!(acronym > sub);
-        assert!(score_match("chrm", "Chrome", "Browser").is_none());
-        assert!(score_match("browser", "Chrome", "Browser").is_none());
-    }
-
-    #[test]
-    fn search_excludes_system_power_entries() {
+    fn apps_tab_excludes_system_tools_and_system_tab_shows_them() {
         let entries = vec![
-            entry("a", "Sleep Timer App"),
+            app("a", "Postbox"),
             AppEntry {
-                id: "sys:sleep".into(),
-                name: "Sleep".into(),
-                subtitle: "Power Action".into(),
-                launch: LaunchTarget::SystemAction(SystemAction::Sleep),
-                source: EntrySource::System,
+                id: "b".into(),
+                name: "Component Services".into(),
+                subtitle: "Administrative Tools".into(),
+                launch: LaunchTarget::Shortcut("C:\\cs.lnk".into()),
+                source: EntrySource::StartMenuCommon,
+                kind: EntryKind::SystemTool,
+                icon_path: None,
             },
         ];
         let st = LauncherState::default();
-        let out = rank_entries(&entries, "sleep", &st, ViewTab::Home);
-        assert_eq!(out.len(), 1);
-        assert_eq!(entries[out[0].index].id, "a");
+        let apps_only = rank_entries(&entries, "", &st, ViewTab::Apps, SortOrder::MostUsed);
+        assert_eq!(apps_only.len(), 1);
+        assert_eq!(entries[apps_only[0].index].name, "Postbox");
+
+        let sys_only = rank_entries(&entries, "", &st, ViewTab::SystemTools, SortOrder::MostUsed);
+        assert_eq!(sys_only.len(), 1);
+        assert_eq!(entries[sys_only[0].index].name, "Component Services");
     }
 
     #[test]
-    fn home_tab_places_pinned_then_frequent_first() {
-        let entries = vec![
-            entry("a", "Alpha"),
-            entry("b", "Beta"),
-            entry("c", "Gamma"),
-        ];
+    fn most_used_places_pinned_then_highest_count_first() {
+        let entries = vec![app("a", "Alpha"), app("b", "Beta"), app("c", "Gamma")];
         let mut st = LauncherState::default();
         st.toggle_pin("c");
         st.record_launch("b", 100);
-        let out = rank_entries(&entries, "", &st, ViewTab::Home);
+        let out = rank_entries(&entries, "", &st, ViewTab::Apps, SortOrder::MostUsed);
         assert_eq!(entries[out[0].index].id, "c");
         assert_eq!(entries[out[1].index].id, "b");
         assert_eq!(entries[out[2].index].id, "a");

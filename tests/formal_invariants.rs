@@ -1,6 +1,8 @@
 use proptest::prelude::*;
-use ruststart::core::model::{deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource, LaunchTarget};
-use ruststart::core::search::{rank_entries, ViewTab};
+use ruststart::core::model::{
+    deduplicate_entries, is_junk_shortcut, AppEntry, EntryKind, EntrySource, LaunchTarget,
+};
+use ruststart::core::search::{rank_entries, SortOrder, ViewTab};
 use ruststart::core::state::LauncherState;
 
 fn arb_source() -> impl Strategy<Value = EntrySource> {
@@ -13,19 +15,26 @@ fn arb_source() -> impl Strategy<Value = EntrySource> {
     ]
 }
 
+fn arb_kind() -> impl Strategy<Value = EntryKind> {
+    prop_oneof![Just(EntryKind::App), Just(EntryKind::SystemTool)]
+}
+
 fn arb_entry() -> impl Strategy<Value = AppEntry> {
     (
         "[a-z]{1,8}",
         "[A-Za-z0-9 ]{1,16}",
         "[A-Za-z ]{1,12}",
         arb_source(),
+        arb_kind(),
     )
-        .prop_map(|(id, name, subtitle, source)| AppEntry {
+        .prop_map(|(id, name, subtitle, source, kind)| AppEntry {
             id: format!("id:{id}"),
             name,
             subtitle,
             launch: LaunchTarget::Shortcut(format!("C:\\{id}.lnk")),
             source,
+            kind,
+            icon_path: None,
         })
 }
 
@@ -45,7 +54,7 @@ proptest! {
                 st.toggle_pin(&first.id);
             }
         }
-        let ranked = rank_entries(&dedup, &query, &st, ViewTab::Home);
+        let ranked = rank_entries(&dedup, &query, &st, ViewTab::Apps, SortOrder::MostUsed);
         for w in ranked.windows(2) {
             prop_assert!(
                 w[0].score >= w[1].score,
@@ -56,6 +65,7 @@ proptest! {
         }
         for r in &ranked {
             prop_assert!(r.index < dedup.len());
+            prop_assert_eq!(dedup[r.index].kind, EntryKind::App);
         }
     }
 

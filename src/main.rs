@@ -4,9 +4,10 @@ use std::env;
 use std::process::ExitCode;
 
 use ruststart::core::model::{
-    deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource, LaunchTarget,
+    classify_entry_kind, deduplicate_entries, is_junk_shortcut, AppEntry, EntryKind, EntrySource,
+    LaunchTarget,
 };
-use ruststart::core::search::{rank_entries, score_match, ViewTab};
+use ruststart::core::search::{rank_entries, score_match, SortOrder, ViewTab};
 use ruststart::core::state::{load_app_cache, LauncherState};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -22,6 +23,8 @@ fn run_self_test() -> Result<String, String> {
             subtitle: "System".into(),
             launch: LaunchTarget::Shortcut("wt.exe".into()),
             source: EntrySource::StartMenuUser,
+            kind: EntryKind::App,
+            icon_path: None,
         },
         AppEntry {
             id: "a:2".into(),
@@ -29,6 +32,8 @@ fn run_self_test() -> Result<String, String> {
             subtitle: "Apps".into(),
             launch: LaunchTarget::AppModelId("wt".into()),
             source: EntrySource::AppsFolder,
+            kind: EntryKind::App,
+            icon_path: None,
         },
         AppEntry {
             id: "a:3".into(),
@@ -36,11 +41,18 @@ fn run_self_test() -> Result<String, String> {
             subtitle: "Rust Tools".into(),
             launch: LaunchTarget::Shortcut("rustdictate.exe".into()),
             source: EntrySource::RustTools,
+            kind: EntryKind::App,
+            icon_path: None,
         },
     ];
     let dedup = deduplicate_entries(sample);
     if dedup.len() != 2 {
         return Err(format!("expected 2 deduped entries, got {}", dedup.len()));
+    }
+    if classify_entry_kind("Component Services", "Administrative Tools", None)
+        != EntryKind::SystemTool
+    {
+        return Err("system tool classification failed".to_string());
     }
     let s_acronym = score_match("wt", "Windows Terminal", "System").unwrap_or(0);
     let s_prefix = score_match("rust", "RustDictate", "Rust Tools").unwrap_or(0);
@@ -53,7 +65,7 @@ fn run_self_test() -> Result<String, String> {
     let mut st = LauncherState::default();
     st.toggle_pin("a:3");
     st.record_launch("a:1", 100);
-    let ranked = rank_entries(&dedup, "", &st, ViewTab::Home);
+    let ranked = rank_entries(&dedup, "", &st, ViewTab::Apps, SortOrder::MostUsed);
     if ranked.first().map(|r| dedup[r.index].id.as_str()) != Some("a:3") {
         return Err("pinned entry did not sort first".to_string());
     }
@@ -66,7 +78,7 @@ fn run_self_test() -> Result<String, String> {
 fn run_cli_search(query: &str) -> ExitCode {
     let state = LauncherState::load_from_path(&LauncherState::default_state_path());
     let entries = deduplicate_entries(load_app_cache(&LauncherState::default_cache_path()));
-    let ranked = rank_entries(&entries, query, &state, ViewTab::Home);
+    let ranked = rank_entries(&entries, query, &state, ViewTab::Apps, SortOrder::MostUsed);
     for r in ranked.iter().take(10) {
         let e = &entries[r.index];
         println!("{} | {} | score={}", e.name, e.subtitle, r.score);
@@ -161,9 +173,10 @@ mod win_app {
 
     use crate::VERSION;
     use ruststart::core::model::{
-        deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource, LaunchTarget, SystemAction,
+        classify_entry_kind, deduplicate_entries, is_junk_shortcut, AppEntry, EntryKind,
+        EntrySource, LaunchTarget, SystemAction,
     };
-    use ruststart::core::search::{rank_entries, RankedEntry, ViewTab};
+    use ruststart::core::search::{rank_entries, RankedEntry, SortOrder, ViewTab};
     use ruststart::core::state::{load_app_cache, save_app_cache, LauncherState};
 
     use windows_sys::Win32::Foundation::{
@@ -202,7 +215,7 @@ mod win_app {
         VK_RETURN, VK_RIGHT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::Shell::{
-        SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+        ExtractIconExW, SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CallNextHookEx, CallWindowProcW, CreatePopupMenu, CreateWindowExW,
@@ -572,13 +585,15 @@ mod win_app {
         visible: bool,
         suppress_blur: bool,
         tab: ViewTab,
+        sort_order: SortOrder,
         query: String,
         entries: Vec<AppEntry>,
         ranked: Vec<RankedEntry>,
         selected: usize,
         scroll_row: usize,
         hover_tile: Option<usize>,
-        hover_all_btn: bool,
+        hover_tab: Option<ViewTab>,
+        hover_sort_btn: bool,
         hover_footer: Option<usize>,
         state: LauncherState,
         state_path: PathBuf,
@@ -622,7 +637,10 @@ mod win_app {
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if ext != "lnk" && ext != "url" && !(source == EntrySource::RustTools && ext == "exe") {
+            if ext != "lnk" && ext != "url" {
+                continue;
+            }
+            if ext == "url" && !root_label.eq_ignore_ascii_case("Steam") {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -632,44 +650,71 @@ mod win_app {
                 continue;
             }
             let full = path.to_string_lossy().to_string();
+            let kind = classify_entry_kind(stem, root_label, None);
             out.push(AppEntry {
                 id: format!("lnk:{}", full.to_ascii_lowercase()),
                 name: stem.trim().to_string(),
                 subtitle: root_label.to_string(),
                 launch: LaunchTarget::Shortcut(full),
                 source,
+                kind,
+                icon_path: None,
             });
         }
     }
 
-    fn scan_start_apps_and_usage_powershell() -> (Vec<AppEntry>, HashMap<String, u32>) {
+    struct LnkMeta {
+        target: String,
+        icon: String,
+        exists: bool,
+    }
+
+    fn scan_start_apps_lnk_and_usage_powershell(
+        lnk_paths: &[String],
+    ) -> (Vec<AppEntry>, HashMap<String, LnkMeta>, HashMap<String, u32>) {
+        // Resolve .lnk targets/icons, UWP/Store apps, and Windows UserAssist counts in one background pass.
+        let mut lnk_file_arg = String::new();
+        let tmp_list = env::temp_dir().join("ruststart_lnks.txt");
+        if !lnk_paths.is_empty() && fs::write(&tmp_list, lnk_paths.join("\n")).is_ok() {
+            lnk_file_arg = tmp_list.to_string_lossy().to_string();
+        }
         let script = concat!(
             "function Rot13($s){$c=$s.ToCharArray();for($i=0;$i -lt $c.Length;$i++){",
             "$v=[int]$c[$i];if($v -ge 65 -and $v -le 90){$c[$i]=[char]((($v-65+13)%26)+65)}",
             "elseif($v -ge 97 -and $v -le 122){$c[$i]=[char]((($v-97+13)%26)+97)}} -join $c};",
             "$apps=@(Get-StartApps | Select-Object Name,AppID);",
+            "$lnks=@{};$lf=$env:RS_LNK_LIST;",
+            "if($lf -and (Test-Path $lf)){$ws=New-Object -ComObject WScript.Shell;",
+            "foreach($p in (Get-Content $lf -Encoding UTF8)){if(!$p){continue}",
+            "try{$sc=$ws.CreateShortcut($p);$t=$sc.TargetPath;$ic=$sc.IconLocation;",
+            "$ex=$true;if($t -and $t -notmatch '%'){ $ex=Test-Path $t };",
+            "$lnks[$p.ToLowerInvariant()]=@{t=$t;i=$ic;e=$ex}}catch{}}};",
             "$ua=@{};",
             "Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist' -ErrorAction SilentlyContinue | ForEach-Object {",
             "$ck=Join-Path $_.PSPath 'Count';if(Test-Path $ck){",
             "(Get-ItemProperty $ck).PSObject.Properties | Where-Object {$_.Name -notlike 'PS*' -and $_.Value -is [byte[]] -and $_.Value.Length -ge 68} | ForEach-Object {",
             "$n=(Rot13 $_.Name);$cnt=[BitConverter]::ToUInt32($_.Value,4);",
             "if($cnt -gt 0){$ua[$n]=$cnt}}}}; ",
-            "@{apps=$apps;ua=$ua} | ConvertTo-Json -Depth 3 -Compress"
+            "@{apps=$apps;lnks=$lnks;ua=$ua} | ConvertTo-Json -Depth 4 -Compress"
         );
-        let output = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW);
+        if !lnk_file_arg.is_empty() {
+            cmd.env("RS_LNK_LIST", &lnk_file_arg);
+        }
+        let output = cmd.output();
+        let _ = fs::remove_file(&tmp_list);
 
         let Ok(out) = output else {
-            return (Vec::new(), HashMap::new());
+            return (Vec::new(), HashMap::new(), HashMap::new());
         };
         if !out.status.success() {
-            return (Vec::new(), HashMap::new());
+            return (Vec::new(), HashMap::new(), HashMap::new());
         }
         let raw = String::from_utf8_lossy(&out.stdout);
         let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
-            return (Vec::new(), HashMap::new());
+            return (Vec::new(), HashMap::new(), HashMap::new());
         };
 
         let mut entries = Vec::new();
@@ -689,13 +734,36 @@ mod win_app {
                 if name.is_empty() || app_id.is_empty() || is_junk_shortcut(name) {
                     continue;
                 }
+                let kind = classify_entry_kind(name, "App", None);
                 entries.push(AppEntry {
                     id: format!("aumid:{}", app_id.to_ascii_lowercase()),
                     name: name.to_string(),
                     subtitle: "App".to_string(),
                     launch: LaunchTarget::AppModelId(app_id.to_string()),
                     source: EntrySource::AppsFolder,
+                    kind,
+                    icon_path: None,
                 });
+            }
+        }
+
+        let mut lnk_meta: HashMap<String, LnkMeta> = HashMap::new();
+        if let Some(obj) = val.get("lnks").and_then(serde_json::Value::as_object) {
+            for (k, v) in obj {
+                let target = v
+                    .get("t")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let icon = v
+                    .get("i")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let exists = v.get("e").and_then(serde_json::Value::as_bool).unwrap_or(true);
+                lnk_meta.insert(k.clone(), LnkMeta { target, icon, exists });
             }
         }
 
@@ -725,15 +793,11 @@ mod win_app {
             }
         }
 
-        (entries, ua_counts)
+        (entries, lnk_meta, ua_counts)
     }
 
     fn scan_fast_local_entries() -> Vec<AppEntry> {
         let mut entries = Vec::new();
-        if let Ok(local_app) = env::var("LOCALAPPDATA") {
-            let rust_tools = PathBuf::from(&local_app).join("Programs").join("rust-tools");
-            scan_shortcuts_dir(&rust_tools, "Rust Tools", EntrySource::RustTools, &mut entries);
-        }
         if let Ok(appdata) = env::var("APPDATA") {
             let user_sm = PathBuf::from(&appdata)
                 .join("Microsoft")
@@ -758,11 +822,36 @@ mod win_app {
         deduplicate_entries(entries)
     }
 
-    fn extract_icon_for_entry(entry: &AppEntry) -> usize {
-        let LaunchTarget::Shortcut(ref path) = entry.launch else {
+    fn load_icon_from_spec(spec: &str) -> usize {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
             return 0;
-        };
-        let wide = to_wide(path);
+        }
+        // Handle "C:\path\file.ico,0" or "C:\Windows\System32\shell32.dll,-15"
+        if let Some((file_part, idx_part)) = trimmed.rsplit_once(',') {
+            let f = file_part.trim().trim_matches('"');
+            if !f.is_empty() && Path::new(f).exists() {
+                if let Ok(idx) = idx_part.trim().parse::<i32>() {
+                    let wide = to_wide(f);
+                    let mut large: HICON = null_mut();
+                    let n = unsafe { ExtractIconExW(wide.as_ptr(), idx, &mut large, null_mut(), 1) };
+                    if n > 0 && !large.is_null() {
+                        return large as usize;
+                    }
+                }
+            }
+        }
+        let clean = trimmed.trim_matches('"');
+        if clean.is_empty() || !Path::new(clean).exists() {
+            return 0;
+        }
+        let wide = to_wide(clean);
+        // Try direct ExtractIconExW first (crisp icon without Windows shortcut arrow overlay)
+        let mut large: HICON = null_mut();
+        let n = unsafe { ExtractIconExW(wide.as_ptr(), 0, &mut large, null_mut(), 1) };
+        if n > 0 && !large.is_null() {
+            return large as usize;
+        }
         unsafe {
             let mut sfi: SHFILEINFOW = std::mem::zeroed();
             let ok = SHGetFileInfoW(
@@ -780,6 +869,19 @@ mod win_app {
         }
     }
 
+    fn extract_icon_for_entry(entry: &AppEntry) -> usize {
+        if let Some(ref ip) = entry.icon_path {
+            let h = load_icon_from_spec(ip);
+            if h != 0 {
+                return h;
+            }
+        }
+        if let LaunchTarget::Shortcut(ref path) = entry.launch {
+            return load_icon_from_spec(path);
+        }
+        0
+    }
+
     fn spawn_full_index_refresh(
         hwnd: HWND,
         pending: Arc<Mutex<Option<PendingIndex>>>,
@@ -787,8 +889,53 @@ mod win_app {
     ) {
         let hwnd_addr = hwnd as usize;
         thread::spawn(move || {
-            let mut entries = scan_fast_local_entries();
-            let (ps_apps, ua_counts) = scan_start_apps_and_usage_powershell();
+            let local_entries = scan_fast_local_entries();
+            let lnk_paths: Vec<String> = local_entries
+                .iter()
+                .filter_map(|e| match &e.launch {
+                    LaunchTarget::Shortcut(p) if p.to_ascii_lowercase().ends_with(".lnk") => {
+                        Some(p.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+
+            let (ps_apps, lnk_meta, ua_counts) =
+                scan_start_apps_lnk_and_usage_powershell(&lnk_paths);
+
+            let mut entries = Vec::with_capacity(local_entries.len() + ps_apps.len());
+            for mut e in local_entries {
+                if let LaunchTarget::Shortcut(ref p) = e.launch {
+                    if let Some(meta) = lnk_meta.get(&p.to_ascii_lowercase()) {
+                        // Drop dead shortcuts whose target .exe was deleted (e.g. old C Battery.lnk)
+                        if !meta.exists {
+                            continue;
+                        }
+                        let target_opt = (!meta.target.is_empty()).then_some(meta.target.as_str());
+                        e.kind = classify_entry_kind(&e.name, &e.subtitle, target_opt);
+
+                        // Prefer explicit custom IconLocation if valid, otherwise the target .exe directly
+                        let custom_icon = if !meta.icon.is_empty() && !meta.icon.starts_with(',') {
+                            let f = meta
+                                .icon
+                                .rsplit_once(',')
+                                .map(|(fp, _)| fp.trim())
+                                .unwrap_or(meta.icon.trim());
+                            if !f.is_empty() && Path::new(f).exists() {
+                                Some(meta.icon.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        e.icon_path = custom_icon.or_else(|| {
+                            (!meta.target.is_empty()).then(|| meta.target.clone())
+                        });
+                    }
+                }
+                entries.push(e);
+            }
             entries.extend(ps_apps);
             let dedup = deduplicate_entries(entries);
             let _ = save_app_cache(&cache_path, &dedup);
@@ -809,8 +956,7 @@ mod win_app {
                 }
             }
 
-            // Extract all 32x32 app icons off the UI thread with COM STA initialized so
-            // SHGetFileInfoW resolves .lnk shortcut targets and custom icon locations.
+            // Extract all 32x32 app icons off the UI thread with COM STA initialized.
             let com_ok = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0 };
             let mut icons = Vec::with_capacity(dedup.len());
             for e in &dedup {
@@ -964,12 +1110,25 @@ mod win_app {
             self.ranked.len().div_ceil(GRID_COLS)
         }
 
-        fn all_apps_btn_rect(&self) -> RECT {
-            let top = self.header_top();
+        fn tab_rects(&self) -> (RECT, RECT) {
+            let top = self.header_top() + 2;
             let h = px(self.dpi, 26);
-            let w = px(self.dpi, 84);
+            let pad = self.pad();
+            let w1 = px(self.dpi, 68);
+            let w2 = px(self.dpi, 108);
+            let gap = px(self.dpi, 6);
+            (
+                make_rect(pad, top, pad + w1, top + h),
+                make_rect(pad + w1 + gap, top, pad + w1 + gap + w2, top + h),
+            )
+        }
+
+        fn sort_btn_rect(&self) -> RECT {
+            let top = self.header_top() + 2;
+            let h = px(self.dpi, 26);
+            let w = px(self.dpi, 92);
             let right = self.win_w() - self.pad();
-            make_rect(right - w, top + 2, right, top + 2 + h)
+            make_rect(right - w, top, right, top + h)
         }
 
         fn footer_buttons(&self) -> Vec<FooterBtn> {
@@ -1029,7 +1188,13 @@ mod win_app {
         }
 
         fn rebuild_ranked(&mut self) {
-            self.ranked = rank_entries(&self.entries, &self.query, &self.state, self.tab);
+            self.ranked = rank_entries(
+                &self.entries,
+                &self.query,
+                &self.state,
+                self.tab,
+                self.sort_order,
+            );
             if self.ranked.is_empty() {
                 self.selected = 0;
                 self.scroll_row = 0;
@@ -1090,7 +1255,8 @@ mod win_app {
             self.selected = 0;
             self.scroll_row = 0;
             self.hover_tile = None;
-            self.hover_all_btn = false;
+            self.hover_tab = None;
+            self.hover_sort_btn = false;
             self.hover_footer = None;
             self.rebuild_ranked();
             self.visible = true;
@@ -1356,42 +1522,59 @@ mod win_app {
 
         SetBkMode(hdc, TRANSPARENT as i32);
 
-        // Header row ("Pinned" / "All apps" / "Matching apps") + pill button
+        // Header row: Apps | System tools tabs (Tab to switch) + right sort toggle
         let htop = app.header_top();
-        let old_font = SelectObject(hdc, app.font_hdr);
-        SetTextColor(hdc, pal.text);
-        let hdr_text = if !app.query.trim().is_empty() {
-            format!("Apps ({})", app.ranked.len())
-        } else if app.tab == ViewTab::AllApps {
-            format!("All apps ({})", app.ranked.len())
-        } else if app.state.pinned.is_empty() {
-            "Most used".to_string()
-        } else {
-            "Pinned & most used".to_string()
-        };
-        let mut hdr_w = to_wide(&hdr_text);
-        let mut hdr_rc = make_rect(pad, htop, rc.right - pad - px(app.dpi, 100), htop + px(app.dpi, HDR_H_96));
-        DrawTextW(hdc, hdr_w.as_mut_ptr(), -1, &mut hdr_rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+        let old_font = SelectObject(hdc, app.font_small);
+        let (rc_apps, rc_sys) = app.tab_rects();
+        for (tab_id, label, trc) in [
+            (ViewTab::Apps, "Apps", rc_apps),
+            (ViewTab::SystemTools, "System tools", rc_sys),
+        ] {
+            let active = app.tab == tab_id;
+            let hovered = app.hover_tab == Some(tab_id);
+            let fill = if active {
+                pal.tile_sel
+            } else if hovered {
+                pal.tile_hover
+            } else {
+                pal.bg
+            };
+            let bbr = CreateSolidBrush(fill);
+            let bpen = CreatePen(PS_SOLID, 1, if active { pal.border } else { fill });
+            let pb = SelectObject(hdc, bbr);
+            let pp = SelectObject(hdc, bpen);
+            RoundRect(hdc, trc.left, trc.top, trc.right, trc.bottom, px(app.dpi, 6), px(app.dpi, 6));
+            SelectObject(hdc, pb);
+            SelectObject(hdc, pp);
+            DeleteObject(bbr);
+            DeleteObject(bpen);
+            SetTextColor(hdc, if active { pal.text } else { pal.muted });
+            let mut lw = to_wide(label);
+            let mut lr = trc;
+            DrawTextW(hdc, lw.as_mut_ptr(), -1, &mut lr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        }
 
         if app.query.trim().is_empty() {
-            let brc = app.all_apps_btn_rect();
-            let fill = if app.hover_all_btn { pal.tile_sel } else { pal.pill_bg };
+            let brc = app.sort_btn_rect();
+            let fill = if app.hover_sort_btn { pal.tile_sel } else { pal.pill_bg };
             let bbr = CreateSolidBrush(fill);
             let pb = SelectObject(hdc, bbr);
             RoundRect(hdc, brc.left, brc.top, brc.right, brc.bottom, px(app.dpi, 6), px(app.dpi, 6));
             SelectObject(hdc, pb);
             DeleteObject(bbr);
-            SelectObject(hdc, app.font_small);
             SetTextColor(hdc, pal.text);
-            let lbl = if app.tab == ViewTab::AllApps { "< Back" } else { "All apps >" };
+            let lbl = match app.sort_order {
+                SortOrder::MostUsed => "Most used",
+                SortOrder::Alphabetical => "A to Z",
+            };
             let mut lw = to_wide(lbl);
             let mut lr = brc;
             DrawTextW(hdc, lw.as_mut_ptr(), -1, &mut lr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
         } else {
-            SelectObject(hdc, app.font_small);
             SetTextColor(hdc, pal.muted);
-            let mut hint_w = to_wide("Enter to open · Esc to close");
-            let mut hrc = make_rect(pad + px(app.dpi, 120), htop, rc.right - pad, htop + px(app.dpi, HDR_H_96));
+            let hint = format!("{} matches · Tab switches", app.ranked.len());
+            let mut hint_w = to_wide(&hint);
+            let mut hrc = make_rect(rc_sys.right + px(app.dpi, 8), htop, rc.right - pad, htop + px(app.dpi, HDR_H_96));
             DrawTextW(hdc, hint_w.as_mut_ptr(), -1, &mut hrc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         }
 
@@ -1770,8 +1953,8 @@ mod win_app {
             if vk == VK_TAB {
                 let main_h = with_app(|a| {
                     a.tab = match a.tab {
-                        ViewTab::Home => ViewTab::AllApps,
-                        ViewTab::AllApps => ViewTab::Home,
+                        ViewTab::Apps => ViewTab::SystemTools,
+                        ViewTab::SystemTools => ViewTab::Apps,
                     };
                     a.selected = 0;
                     a.scroll_row = 0;
@@ -1898,11 +2081,20 @@ mod win_app {
                 let pt = point_from_lparam(lp);
                 let dirty = with_app(|a| {
                     let ht = a.hit_tile(pt);
-                    let ha = a.query.trim().is_empty() && in_rect(pt, a.all_apps_btn_rect());
+                    let (rc_apps, rc_sys) = a.tab_rects();
+                    let htab = if in_rect(pt, rc_apps) {
+                        Some(ViewTab::Apps)
+                    } else if in_rect(pt, rc_sys) {
+                        Some(ViewTab::SystemTools)
+                    } else {
+                        None
+                    };
+                    let hs = a.query.trim().is_empty() && in_rect(pt, a.sort_btn_rect());
                     let hf = a.footer_buttons().iter().position(|b| in_rect(pt, b.rc));
-                    if ht != a.hover_tile || ha != a.hover_all_btn || hf != a.hover_footer {
+                    if ht != a.hover_tile || htab != a.hover_tab || hs != a.hover_sort_btn || hf != a.hover_footer {
                         a.hover_tile = ht;
-                        a.hover_all_btn = ha;
+                        a.hover_tab = htab;
+                        a.hover_sort_btn = hs;
                         a.hover_footer = hf;
                         if let Some(t) = ht {
                             a.selected = t;
@@ -1941,10 +2133,25 @@ mod win_app {
                     Footer(FooterKind),
                 }
                 let outcome = with_app(|a| {
-                    if a.query.trim().is_empty() && in_rect(pt, a.all_apps_btn_rect()) {
-                        a.tab = match a.tab {
-                            ViewTab::Home => ViewTab::AllApps,
-                            ViewTab::AllApps => ViewTab::Home,
+                    let (rc_apps, rc_sys) = a.tab_rects();
+                    if in_rect(pt, rc_apps) && a.tab != ViewTab::Apps {
+                        a.tab = ViewTab::Apps;
+                        a.selected = 0;
+                        a.scroll_row = 0;
+                        a.rebuild_ranked();
+                        return ClickOutcome::Repaint;
+                    }
+                    if in_rect(pt, rc_sys) && a.tab != ViewTab::SystemTools {
+                        a.tab = ViewTab::SystemTools;
+                        a.selected = 0;
+                        a.scroll_row = 0;
+                        a.rebuild_ranked();
+                        return ClickOutcome::Repaint;
+                    }
+                    if a.query.trim().is_empty() && in_rect(pt, a.sort_btn_rect()) {
+                        a.sort_order = match a.sort_order {
+                            SortOrder::MostUsed => SortOrder::Alphabetical,
+                            SortOrder::Alphabetical => SortOrder::MostUsed,
                         };
                         a.selected = 0;
                         a.scroll_row = 0;
@@ -2196,14 +2403,16 @@ mod win_app {
                 user_display,
                 visible: false,
                 suppress_blur: false,
-                tab: ViewTab::Home,
+                tab: ViewTab::Apps,
+                sort_order: SortOrder::MostUsed,
                 query: String::new(),
                 entries: initial_entries,
                 ranked: Vec::new(),
                 selected: 0,
                 scroll_row: 0,
                 hover_tile: None,
-                hover_all_btn: false,
+                hover_tab: None,
+                hover_sort_btn: false,
                 hover_footer: None,
                 state,
                 state_path,

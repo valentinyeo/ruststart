@@ -2,6 +2,13 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EntryKind {
+    #[default]
+    App,
+    SystemTool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EntrySource {
     RustTools,
@@ -14,9 +21,9 @@ pub enum EntrySource {
 impl EntrySource {
     pub fn priority(self) -> u8 {
         match self {
-            Self::RustTools => 5,
-            Self::StartMenuUser => 4,
-            Self::StartMenuCommon => 3,
+            Self::StartMenuUser => 5,
+            Self::StartMenuCommon => 4,
+            Self::RustTools => 3,
             Self::AppsFolder => 2,
             Self::System => 1,
         }
@@ -49,6 +56,10 @@ pub struct AppEntry {
     pub subtitle: String,
     pub launch: LaunchTarget,
     pub source: EntrySource,
+    #[serde(default)]
+    pub kind: EntryKind,
+    #[serde(default)]
+    pub icon_path: Option<String>,
 }
 
 impl AppEntry {
@@ -75,11 +86,111 @@ pub fn is_junk_shortcut(name: &str) -> bool {
         "visit ",
         "documentation",
         "changelog",
+        "install additional tools",
     ];
     if bad_prefixes.iter().any(|p| lower.starts_with(p)) {
         return true;
     }
-    lower.contains("uninstall") || lower.ends_with(" help") || lower.ends_with(" website")
+    let bad_substrings = [
+        "uninstall",
+        "release notes",
+        "module docs",
+        "manuals (",
+        "faqs",
+        "support center",
+        "documentation",
+    ];
+    if bad_substrings.iter().any(|s| lower.contains(s)) {
+        return true;
+    }
+    lower.ends_with(" help") || lower.ends_with(" website")
+}
+
+/// Classify whether a Start Menu entry belongs in User Apps vs System Tools & Scripts.
+pub fn classify_entry_kind(name: &str, folder: &str, target_path: Option<&str>) -> EntryKind {
+    let nl = name.trim().to_ascii_lowercase();
+    let fl = folder.trim().to_ascii_lowercase();
+
+    let system_folders = [
+        "administrative tools",
+        "system tools",
+        "windows tools",
+        "accessories",
+        "accessibility",
+        "windows powershell",
+        "startup",
+        "optional",
+        "battery charge limit",
+    ];
+    if system_folders.iter().any(|f| fl == *f || fl.contains(f)) {
+        return EntryKind::SystemTool;
+    }
+
+    let system_name_hits = [
+        "administrative tools",
+        "component services",
+        "computer management",
+        "odbc data sources",
+        "registry editor",
+        "resource monitor",
+        "recovery drive",
+        "recoverydrive",
+        "system configuration",
+        "system information",
+        "memory diagnostics",
+        "iscsi initiator",
+        "security configuration",
+        "disk cleanup",
+        "defragment",
+        "event viewer",
+        "task scheduler",
+        "character map",
+        "command prompt",
+        "control panel",
+        "powershell",
+        "debugging terminal",
+        "no uac",
+        "charge to ",
+        "bonsai start",
+        "bonsai stop",
+        "jellyfin on",
+        "jellyfin off",
+        "mcp relay",
+        "idle (python",
+        "node.js command prompt",
+        "git cmd",
+        "git bash",
+        "git gui",
+        "acpiecnl",
+    ];
+    if nl == "run" || nl == "services" || nl == "service" || system_name_hits.iter().any(|s| nl.contains(s)) {
+        return EntryKind::SystemTool;
+    }
+
+    if let Some(tp) = target_path {
+        let tpl = tp.trim().to_ascii_lowercase();
+        let script_exts = [".bat", ".cmd", ".ps1", ".vbs", ".js", ".msc", ".cpl"];
+        if script_exts.iter().any(|ext| tpl.ends_with(ext)) {
+            return EntryKind::SystemTool;
+        }
+        let fname = tpl.rsplit(['\\', '/']).next().unwrap_or("");
+        let script_hosts = [
+            "cmd.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "wscript.exe",
+            "cscript.exe",
+            "mmc.exe",
+            "rundll32.exe",
+            "control.exe",
+            "msiexec.exe",
+        ];
+        if script_hosts.contains(&fname) {
+            return EntryKind::SystemTool;
+        }
+    }
+
+    EntryKind::App
 }
 
 pub fn builtin_system_entries() -> Vec<AppEntry> {
@@ -90,6 +201,8 @@ pub fn builtin_system_entries() -> Vec<AppEntry> {
             subtitle: "Windows System".to_string(),
             launch: LaunchTarget::SystemAction(SystemAction::Settings),
             source: EntrySource::System,
+            kind: EntryKind::SystemTool,
+            icon_path: None,
         },
         AppEntry {
             id: "sys:explorer".to_string(),
@@ -97,6 +210,8 @@ pub fn builtin_system_entries() -> Vec<AppEntry> {
             subtitle: "Windows System".to_string(),
             launch: LaunchTarget::SystemAction(SystemAction::Explorer),
             source: EntrySource::System,
+            kind: EntryKind::SystemTool,
+            icon_path: None,
         },
         AppEntry {
             id: "sys:taskmgr".to_string(),
@@ -104,6 +219,8 @@ pub fn builtin_system_entries() -> Vec<AppEntry> {
             subtitle: "Windows System".to_string(),
             launch: LaunchTarget::SystemAction(SystemAction::TaskManager),
             source: EntrySource::System,
+            kind: EntryKind::SystemTool,
+            icon_path: None,
         },
         AppEntry {
             id: "sys:terminal".to_string(),
@@ -111,34 +228,8 @@ pub fn builtin_system_entries() -> Vec<AppEntry> {
             subtitle: "Windows System".to_string(),
             launch: LaunchTarget::SystemAction(SystemAction::Terminal),
             source: EntrySource::System,
-        },
-        AppEntry {
-            id: "sys:lock".to_string(),
-            name: "Lock PC".to_string(),
-            subtitle: "Power Action".to_string(),
-            launch: LaunchTarget::SystemAction(SystemAction::Lock),
-            source: EntrySource::System,
-        },
-        AppEntry {
-            id: "sys:sleep".to_string(),
-            name: "Sleep".to_string(),
-            subtitle: "Power Action".to_string(),
-            launch: LaunchTarget::SystemAction(SystemAction::Sleep),
-            source: EntrySource::System,
-        },
-        AppEntry {
-            id: "sys:restart".to_string(),
-            name: "Restart PC".to_string(),
-            subtitle: "Power Action".to_string(),
-            launch: LaunchTarget::SystemAction(SystemAction::Restart),
-            source: EntrySource::System,
-        },
-        AppEntry {
-            id: "sys:shutdown".to_string(),
-            name: "Shut Down PC".to_string(),
-            subtitle: "Power Action".to_string(),
-            launch: LaunchTarget::SystemAction(SystemAction::Shutdown),
-            source: EntrySource::System,
+            kind: EntryKind::SystemTool,
+            icon_path: None,
         },
     ]
 }
@@ -172,12 +263,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filters_uninstall_and_help_junk() {
+    fn filters_uninstall_and_docs_junk() {
         assert!(is_junk_shortcut("Uninstall T3 Code (Beta)"));
-        assert!(is_junk_shortcut("Readme"));
-        assert!(is_junk_shortcut("Python 3.12 Help"));
+        assert!(is_junk_shortcut("Git Release Notes"));
+        assert!(is_junk_shortcut("Python 3.14 Module Docs (64-bit)"));
+        assert!(is_junk_shortcut("Steam Support Center"));
         assert!(!is_junk_shortcut("RustDictate"));
         assert!(!is_junk_shortcut("1Password"));
+    }
+
+    #[test]
+    fn classifies_system_tools_and_scripts_separately_from_user_apps() {
+        assert_eq!(
+            classify_entry_kind("Component Services", "Administrative Tools", None),
+            EntryKind::SystemTool
+        );
+        assert_eq!(
+            classify_entry_kind("Bonsai Start", "Start Menu", Some("C:\\Windows\\System32\\cmd.exe")),
+            EntryKind::SystemTool
+        );
+        assert_eq!(
+            classify_entry_kind("Custom Script", "Start Menu", Some("C:\\scripts\\run.ps1")),
+            EntryKind::SystemTool
+        );
+        assert_eq!(
+            classify_entry_kind("Postbox", "Start Menu", Some("C:\\Users\\valen\\AppData\\Local\\Postbox\\postbox.exe")),
+            EntryKind::App
+        );
+        assert_eq!(
+            classify_entry_kind("Google Chrome", "All Programs", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")),
+            EntryKind::App
+        );
     }
 
     #[test]
@@ -188,6 +304,8 @@ mod tests {
             subtitle: "Windows App".into(),
             launch: LaunchTarget::AppModelId("foo".into()),
             source: EntrySource::AppsFolder,
+            kind: EntryKind::App,
+            icon_path: None,
         };
         let b = AppEntry {
             id: "lnk:rustram".into(),
@@ -195,6 +313,8 @@ mod tests {
             subtitle: "Start Menu".into(),
             launch: LaunchTarget::Shortcut("C:\\rustram.lnk".into()),
             source: EntrySource::StartMenuUser,
+            kind: EntryKind::App,
+            icon_path: None,
         };
         let dedup = deduplicate_entries(vec![a, b]);
         assert_eq!(dedup.len(), 1);
