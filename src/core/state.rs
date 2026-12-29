@@ -104,9 +104,23 @@ impl LauncherState {
         self.usage.get(id).map(|u| u.count).unwrap_or(0)
     }
 
+    pub fn last_used(&self, id: &str) -> u64 {
+        self.usage.get(id).map(|u| u.last_used_unix).unwrap_or(0)
+    }
+
+    pub fn merge_external_count(&mut self, id: &str, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let entry = self.usage.entry(id.to_string()).or_default();
+        if count > entry.count {
+            entry.count = count;
+        }
+    }
+
     pub fn frecency_bonus(&self, id: &str) -> i32 {
-        let c = self.launch_count(id).min(50) as i32;
-        c * 35
+        let c = self.launch_count(id).min(200) as i32;
+        c * 20
     }
 }
 
@@ -144,10 +158,10 @@ mod tests {
     #[test]
     fn record_launch_increments_and_caps_bonus() {
         let mut st = LauncherState::default();
-        for i in 1..=80 {
+        for i in 1..=250 {
             st.record_launch("app:a", i * 10);
         }
-        assert_eq!(st.launch_count("app:a"), 80);
-        assert_eq!(st.frecency_bonus("app:a"), 50 * 35);
+        assert_eq!(st.launch_count("app:a"), 250);
+        assert_eq!(st.frecency_bonus("app:a"), 200 * 20);
     }
 }

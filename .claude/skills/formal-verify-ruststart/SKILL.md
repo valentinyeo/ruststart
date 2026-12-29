@@ -24,4 +24,4 @@ python3 .claude/skills/formal-verify-ruststart/scripts/check-mutation.py
 ## Coverage Record
 
 - Files: `src/core/model.rs`, `src/core/search.rs`, `src/core/state.rs`
-- Sync status: verified for v0.2.0 app-only reduction search and descending score invariant
+- Sync status: verified for v0.3.4 Most Used sorting, UserAssist merge, and descending score invariant

@@ -97,12 +97,12 @@ pub fn rank_entries(
             continue;
         }
         let is_pinned = state.is_pinned(&entry.id);
+        let launches = state.launch_count(&entry.id).min(500_000) as i32;
         let base_score = if trimmed.is_empty() {
             match tab {
                 ViewTab::Home => {
-                    let pin_boost = if is_pinned { 50_000 } else { 0 };
-                    let freq = state.frecency_bonus(&entry.id);
-                    pin_boost + freq
+                    let pin_boost = if is_pinned { 1_000_000 } else { 0 };
+                    pin_boost + launches
                 }
                 ViewTab::AllApps => 0,
             }
@@ -129,6 +129,11 @@ pub fn rank_entries(
         ranked.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
+                .then_with(|| {
+                    state
+                        .last_used(&entries[b.index].id)
+                        .cmp(&state.last_used(&entries[a.index].id))
+                })
                 .then_with(|| {
                     entries[a.index]
                         .normalized_name()

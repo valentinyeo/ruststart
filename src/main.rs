@@ -548,6 +548,7 @@ mod win_app {
     struct PendingIndex {
         entries: Vec<AppEntry>,
         icons: Vec<(String, usize)>,
+        usage_counts: Vec<(String, u32)>,
     }
 
     struct AppRuntime {
@@ -635,56 +636,90 @@ mod win_app {
         }
     }
 
-    fn scan_start_apps_powershell() -> Vec<AppEntry> {
+    fn scan_start_apps_and_usage_powershell() -> (Vec<AppEntry>, HashMap<String, u32>) {
+        let script = concat!(
+            "function Rot13($s){$c=$s.ToCharArray();for($i=0;$i -lt $c.Length;$i++){",
+            "$v=[int]$c[$i];if($v -ge 65 -and $v -le 90){$c[$i]=[char]((($v-65+13)%26)+65)}",
+            "elseif($v -ge 97 -and $v -le 122){$c[$i]=[char]((($v-97+13)%26)+97)}} -join $c};",
+            "$apps=@(Get-StartApps | Select-Object Name,AppID);",
+            "$ua=@{};",
+            "Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist' -ErrorAction SilentlyContinue | ForEach-Object {",
+            "$ck=Join-Path $_.PSPath 'Count';if(Test-Path $ck){",
+            "(Get-ItemProperty $ck).PSObject.Properties | Where-Object {$_.Name -notlike 'PS*' -and $_.Value -is [byte[]] -and $_.Value.Length -ge 68} | ForEach-Object {",
+            "$n=(Rot13 $_.Name);$cnt=[BitConverter]::ToUInt32($_.Value,4);",
+            "if($cnt -gt 0){$ua[$n]=$cnt}}}}; ",
+            "@{apps=$apps;ua=$ua} | ConvertTo-Json -Depth 3 -Compress"
+        );
         let output = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress",
-            ])
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
 
         let Ok(out) = output else {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         };
         if !out.status.success() {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         }
         let raw = String::from_utf8_lossy(&out.stdout);
         let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         };
-        let list = match val {
-            serde_json::Value::Array(arr) => arr,
-            obj @ serde_json::Value::Object(_) => vec![obj],
-            _ => Vec::new(),
-        };
-        let mut entries = Vec::with_capacity(list.len());
-        for item in list {
-            let name = item
-                .get("Name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let app_id = item
-                .get("AppID")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if name.is_empty() || app_id.is_empty() || is_junk_shortcut(name) {
-                continue;
+
+        let mut entries = Vec::new();
+        if let Some(arr) = val.get("apps").and_then(serde_json::Value::as_array) {
+            entries.reserve(arr.len());
+            for item in arr {
+                let name = item
+                    .get("Name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let app_id = item
+                    .get("AppID")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if name.is_empty() || app_id.is_empty() || is_junk_shortcut(name) {
+                    continue;
+                }
+                entries.push(AppEntry {
+                    id: format!("aumid:{}", app_id.to_ascii_lowercase()),
+                    name: name.to_string(),
+                    subtitle: "App".to_string(),
+                    launch: LaunchTarget::AppModelId(app_id.to_string()),
+                    source: EntrySource::AppsFolder,
+                });
             }
-            entries.push(AppEntry {
-                id: format!("aumid:{}", app_id.to_ascii_lowercase()),
-                name: name.to_string(),
-                subtitle: "App".to_string(),
-                launch: LaunchTarget::AppModelId(app_id.to_string()),
-                source: EntrySource::AppsFolder,
-            });
         }
-        entries
+
+        let mut ua_counts: HashMap<String, u32> = HashMap::new();
+        if let Some(obj) = val.get("ua").and_then(serde_json::Value::as_object) {
+            for (k, v) in obj {
+                let Some(c) = v.as_u64().map(|n| n.min(u64::from(u32::MAX)) as u32) else {
+                    continue;
+                };
+                if c == 0 {
+                    continue;
+                }
+                let cleaned = k.trim_start_matches("|!").to_ascii_lowercase();
+                let entry_key = if cleaned.contains('!') {
+                    cleaned
+                } else {
+                    Path::new(&cleaned)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                if !entry_key.is_empty() {
+                    let slot = ua_counts.entry(entry_key).or_insert(0);
+                    *slot = (*slot).max(c);
+                }
+            }
+        }
+
+        (entries, ua_counts)
     }
 
     fn scan_fast_local_entries() -> Vec<AppEntry> {
@@ -747,9 +782,26 @@ mod win_app {
         let hwnd_addr = hwnd as usize;
         thread::spawn(move || {
             let mut entries = scan_fast_local_entries();
-            entries.extend(scan_start_apps_powershell());
+            let (ps_apps, ua_counts) = scan_start_apps_and_usage_powershell();
+            entries.extend(ps_apps);
             let dedup = deduplicate_entries(entries);
             let _ = save_app_cache(&cache_path, &dedup);
+
+            let mut usage_counts = Vec::new();
+            for e in &dedup {
+                let mut best = 0u32;
+                if let LaunchTarget::AppModelId(ref aumid) = e.launch {
+                    if let Some(&c) = ua_counts.get(&aumid.to_ascii_lowercase()) {
+                        best = best.max(c);
+                    }
+                }
+                if let Some(&c) = ua_counts.get(&e.normalized_name()) {
+                    best = best.max(c);
+                }
+                if best > 0 {
+                    usage_counts.push((e.id.clone(), best));
+                }
+            }
 
             // Extract all 32x32 app icons off the UI thread so WM_PAINT never touches disk.
             let mut icons = Vec::with_capacity(dedup.len());
@@ -764,6 +816,7 @@ mod win_app {
                 if let Some(old) = guard.replace(PendingIndex {
                     entries: dedup,
                     icons,
+                    usage_counts,
                 }) {
                     for (_, h) in old.icons {
                         if h != 0 {
@@ -1288,9 +1341,9 @@ mod win_app {
         } else if app.tab == ViewTab::AllApps {
             format!("All apps ({})", app.ranked.len())
         } else if app.state.pinned.is_empty() {
-            "Apps".to_string()
+            "Most used".to_string()
         } else {
-            "Pinned".to_string()
+            "Pinned & most used".to_string()
         };
         let mut hdr_w = to_wide(&hdr_text);
         let mut hdr_rc = make_rect(pad, htop, rc.right - pad - px(app.dpi, 100), htop + px(app.dpi, HDR_H_96));
@@ -1729,6 +1782,17 @@ mod win_app {
                     let next = a.pending.lock().ok().and_then(|mut g| g.take());
                     if let Some(pkg) = next {
                         a.entries = pkg.entries;
+                        let mut merged_any = false;
+                        for (id, c) in pkg.usage_counts {
+                            let before = a.state.launch_count(&id);
+                            a.state.merge_external_count(&id, c);
+                            if a.state.launch_count(&id) != before {
+                                merged_any = true;
+                            }
+                        }
+                        if merged_any {
+                            let _ = a.state.save_atomic(&a.state_path);
+                        }
                         for (id, h_raw) in pkg.icons {
                             let new_h = h_raw as HICON;
                             if let Some(old_h) = a.icon_cache.insert(id, new_h) {
