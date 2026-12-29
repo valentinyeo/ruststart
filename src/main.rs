@@ -215,10 +215,9 @@ mod win_app {
     use windows_sys::Win32::UI::Controls::EM_SETMARGINS;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, RegisterHotKey, SendInput, SetFocus, UnregisterHotKey, INPUT, INPUT_0,
-        INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-        MOD_SHIFT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_LWIN, VK_NEXT, VK_PRIOR,
-        VK_RETURN, VK_RIGHT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
+        GetKeyState, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_KEYUP, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_LWIN, VK_NEXT,
+        VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::Shell::{
         ExtractIconExW, SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
@@ -235,10 +234,10 @@ mod win_app {
         KBDLLHOOKSTRUCT, MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
         MSLLHOOKSTRUCT, MSG, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
         TPM_RIGHTBUTTON, WA_INACTIVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_COMMAND,
-        WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-        WM_SETFONT, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WNDCLASSEXW,
-        WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT,
+        WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WNDCLASSEXW, WNDPROC,
+        WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     const EC_LEFTMARGIN: u32 = 1;
@@ -248,8 +247,6 @@ mod win_app {
 
     const WM_TOGGLE_SHOW: u32 = WM_APP + 2;
     const WM_APPS_READY: u32 = WM_APP + 3;
-
-    const HK_OPEN: i32 = 1;
 
     const IDM_POS_LEFT: usize = 1002;
     const IDM_POS_CENTER: usize = 1003;
@@ -727,6 +724,22 @@ Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssi
     }
   }
 }
+$s11 = Get-ItemProperty "HKCU:\Software\Stardock\Start8\Start8.ini\PopularData" -ErrorAction SilentlyContinue
+if ($s11) {
+  $s11c = @{}
+  foreach ($prop in $s11.PSObject.Properties) {
+    if ($prop.Name -like "PS*") { continue }
+    $parts = ([string]$prop.Value) -split "\|"
+    if ($parts.Length -ge 5 -and $parts[4]) {
+      $nm = $parts[4].Trim().ToLowerInvariant()
+      if ($nm) { $s11c[$nm] = [int]$s11c[$nm] + 1 }
+    }
+  }
+  foreach ($k in $s11c.Keys) {
+    $prev = if ($ua.ContainsKey($k)) { [int]$ua[$k] } else { 0 }
+    if ($s11c[$k] -gt $prev) { $ua[$k] = $s11c[$k] }
+  }
+}
 $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Compress
 [System.IO.File]::WriteAllText($OutJson, $json, [System.Text.UTF8Encoding]::new($false))
 "#;
@@ -825,7 +838,12 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                     continue;
                 }
                 let cleaned = k.trim_start_matches("|!").to_ascii_lowercase();
-                let entry_key = if cleaned.contains('!') {
+                let entry_key = if cleaned.contains('!')
+                    || (!cleaned.contains('\\')
+                        && !cleaned.contains('/')
+                        && !cleaned.ends_with(".exe")
+                        && !cleaned.ends_with(".lnk"))
+                {
                     cleaned
                 } else {
                     Path::new(&cleaned)
@@ -2296,10 +2314,6 @@ Start-Process "ms-settings:appsfeatures"
                 toggle_launcher_outer();
                 return 0;
             }
-            WM_HOTKEY if wp as i32 == HK_OPEN => {
-                toggle_launcher_outer();
-                return 0;
-            }
             WM_APPS_READY => {
                 let need_paint = with_app(|a| {
                     let next = a.pending.lock().ok().and_then(|mut g| g.take());
@@ -2720,15 +2734,6 @@ Start-Process "ms-settings:appsfeatures"
             let h_kbd: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0);
             let h_mouse: HHOOK = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), hinst, 0);
 
-            if RegisterHotKey(hwnd, HK_OPEN, MOD_ALT | MOD_NOREPEAT, u32::from(VK_SPACE)) == 0 {
-                let _ = RegisterHotKey(
-                    hwnd,
-                    HK_OPEN,
-                    MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                    u32::from(VK_SPACE),
-                );
-            }
-
             // Refresh full app + UWP/PWA index and pre-load all 32x32 icons once on background thread
             spawn_full_index_refresh(hwnd, pending, cache_path);
 
@@ -2745,7 +2750,6 @@ Start-Process "ms-settings:appsfeatures"
             if !h_mouse.is_null() {
                 UnhookWindowsHookEx(h_mouse);
             }
-            UnregisterHotKey(hwnd, HK_OPEN);
             if !mutex.is_null() {
                 CloseHandle(mutex);
             }

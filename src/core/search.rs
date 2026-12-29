@@ -62,42 +62,19 @@ fn score_single_token(token: &str, name_orig: &str, name_lower: &str) -> Option<
     None
 }
 
-/// Strict reduction filter: matches every whitespace-separated query token against the
-/// entry's name (highest score) or explicit keywords (for Windows Settings aliases like
-/// "remove program" -> "Add or remove programs"). Normal apps have empty keywords.
-pub fn score_match(query: &str, name: &str, keywords: &str) -> Option<i32> {
+/// Strict name-only reduction filter: every whitespace-separated query token must match
+/// the entry's name (exact, prefix, word prefix, acronym, or contiguous substring).
+pub fn score_match(query: &str, name: &str, _subtitle: &str) -> Option<i32> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return Some(0);
     }
     let nl = name.trim().to_ascii_lowercase();
-    if !nl.is_empty() {
-        if let Some(full) = score_single_token(&q, name, &nl) {
-            return Some(full);
-        }
-        let tokens: Vec<&str> = q.split_whitespace().collect();
-        if tokens.len() > 1 {
-            let mut total = 0i32;
-            let mut all_hit = true;
-            for tok in &tokens {
-                if let Some(s) = score_single_token(tok, name, &nl) {
-                    total += s;
-                } else {
-                    all_hit = false;
-                    break;
-                }
-            }
-            if all_hit {
-                return Some(total / 2);
-            }
-        }
-    }
-    let kw = keywords.trim().to_ascii_lowercase();
-    if kw.is_empty() {
+    if nl.is_empty() {
         return None;
     }
-    if let Some(full) = score_single_token(&q, keywords, &kw) {
-        return Some((full * 3) / 4);
+    if let Some(full) = score_single_token(&q, name, &nl) {
+        return Some(full);
     }
     let tokens: Vec<&str> = q.split_whitespace().collect();
     if tokens.len() <= 1 {
@@ -105,9 +82,22 @@ pub fn score_match(query: &str, name: &str, keywords: &str) -> Option<i32> {
     }
     let mut total = 0i32;
     for tok in tokens {
-        total += score_single_token(tok, keywords, &kw)?;
+        total += score_single_token(tok, name, &nl)?;
     }
-    Some((total * 3) / 8)
+    Some(total / 2)
+}
+
+/// Reduction filter that matches entry name first, and falls back to explicit keywords
+/// (used for built-in Windows Settings aliases like "remove program" -> "Add or remove programs").
+pub fn score_match_with_keywords(query: &str, name: &str, keywords: &str) -> Option<i32> {
+    if let Some(s) = score_match(query, name, "") {
+        return Some(s);
+    }
+    let kw = keywords.trim();
+    if kw.is_empty() {
+        return None;
+    }
+    score_match(query, kw, "").map(|s| (s * 3) / 4)
 }
 
 pub fn rank_entries(
@@ -146,7 +136,7 @@ pub fn rank_entries(
                 SortOrder::Alphabetical => 0,
             }
         } else {
-            let Some(m) = score_match(trimmed, &entry.name, &entry.keywords) else {
+            let Some(m) = score_match_with_keywords(trimmed, &entry.name, &entry.keywords) else {
                 continue;
             };
             let pin_boost = if is_pinned { 400 } else { 0 };
