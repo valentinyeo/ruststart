@@ -158,6 +158,7 @@ mod win_app {
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use crate::VERSION;
     use ruststart::core::model::{
         builtin_system_entries, deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource,
         LaunchTarget, SystemAction,
