@@ -654,6 +654,20 @@ mod win_app {
                 continue;
             }
             let full = path.to_string_lossy().to_string();
+            let mut url_icon = None;
+            if ext == "url" {
+                if let Ok(txt) = fs::read_to_string(&path) {
+                    for line in txt.lines() {
+                        if let Some(rest) = line.strip_prefix("IconFile=").or_else(|| line.strip_prefix("iconfile=")) {
+                            let f = rest.trim();
+                            if !f.is_empty() && Path::new(f).exists() {
+                                url_icon = Some(f.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             let kind = classify_entry_kind(stem, root_label, None);
             out.push(AppEntry {
                 id: format!("lnk:{}", full.to_ascii_lowercase()),
@@ -662,7 +676,7 @@ mod win_app {
                 launch: LaunchTarget::Shortcut(full),
                 source,
                 kind,
-                icon_path: None,
+                icon_path: url_icon,
                 keywords: String::new(),
             });
         }
@@ -1279,16 +1293,21 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
             self.ranked.len().div_ceil(GRID_COLS)
         }
 
-        fn tab_rects(&self) -> (RECT, RECT) {
+        fn tab_rects(&self) -> (RECT, RECT, RECT) {
             let top = self.header_top() + 2;
             let h = px(self.dpi, 26);
             let pad = self.pad();
-            let w1 = px(self.dpi, 68);
-            let w2 = px(self.dpi, 108);
+            let w1 = px(self.dpi, 62);
+            let w2 = px(self.dpi, 72);
+            let w3 = px(self.dpi, 104);
             let gap = px(self.dpi, 6);
+            let x1 = pad;
+            let x2 = x1 + w1 + gap;
+            let x3 = x2 + w2 + gap;
             (
-                make_rect(pad, top, pad + w1, top + h),
-                make_rect(pad + w1 + gap, top, pad + w1 + gap + w2, top + h),
+                make_rect(x1, top, x1 + w1, top + h),
+                make_rect(x2, top, x2 + w2, top + h),
+                make_rect(x3, top, x3 + w3, top + h),
             )
         }
 
@@ -1703,12 +1722,13 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
 
         SetBkMode(hdc, TRANSPARENT as i32);
 
-        // Header row: Apps | System tools tabs (Tab to switch) + right sort toggle
+        // Header row: Apps | Games | System tools tabs (Tab to switch) + right sort toggle
         let htop = app.header_top();
         let old_font = SelectObject(hdc, app.font_small);
-        let (rc_apps, rc_sys) = app.tab_rects();
+        let (rc_apps, rc_games, rc_sys) = app.tab_rects();
         for (tab_id, label, trc) in [
             (ViewTab::Apps, "Apps", rc_apps),
+            (ViewTab::Games, "Games", rc_games),
             (ViewTab::SystemTools, "System tools", rc_sys),
         ] {
             let active = app.tab == tab_id;
@@ -2260,7 +2280,8 @@ Start-Process "ms-settings:appsfeatures"
             if vk == VK_TAB {
                 let main_h = with_app(|a| {
                     a.tab = match a.tab {
-                        ViewTab::Apps => ViewTab::SystemTools,
+                        ViewTab::Apps => ViewTab::Games,
+                        ViewTab::Games => ViewTab::SystemTools,
                         ViewTab::SystemTools => ViewTab::Apps,
                     };
                     a.selected = 0;
@@ -2384,9 +2405,11 @@ Start-Process "ms-settings:appsfeatures"
                 let pt = point_from_lparam(lp);
                 let dirty = with_app(|a| {
                     let ht = a.hit_tile(pt);
-                    let (rc_apps, rc_sys) = a.tab_rects();
+                    let (rc_apps, rc_games, rc_sys) = a.tab_rects();
                     let htab = if in_rect(pt, rc_apps) {
                         Some(ViewTab::Apps)
+                    } else if in_rect(pt, rc_games) {
+                        Some(ViewTab::Games)
                     } else if in_rect(pt, rc_sys) {
                         Some(ViewTab::SystemTools)
                     } else {
@@ -2436,9 +2459,16 @@ Start-Process "ms-settings:appsfeatures"
                     Footer(FooterKind),
                 }
                 let outcome = with_app(|a| {
-                    let (rc_apps, rc_sys) = a.tab_rects();
+                    let (rc_apps, rc_games, rc_sys) = a.tab_rects();
                     if in_rect(pt, rc_apps) && a.tab != ViewTab::Apps {
                         a.tab = ViewTab::Apps;
+                        a.selected = 0;
+                        a.scroll_row = 0;
+                        a.rebuild_ranked();
+                        return ClickOutcome::Repaint;
+                    }
+                    if in_rect(pt, rc_games) && a.tab != ViewTab::Games {
+                        a.tab = ViewTab::Games;
                         a.selected = 0;
                         a.scroll_row = 0;
                         a.rebuild_ranked();

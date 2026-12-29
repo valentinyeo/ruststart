@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub enum EntryKind {
     #[default]
     App,
+    Game,
     SystemTool,
 }
 
@@ -109,10 +110,84 @@ pub fn is_junk_shortcut(name: &str) -> bool {
     lower.ends_with(" help") || lower.ends_with(" website")
 }
 
-/// Classify whether a Start Menu entry belongs in User Apps vs System Tools & Scripts.
+/// Classify whether a Start Menu entry belongs in User Apps, Games, or System Tools & Scripts.
 pub fn classify_entry_kind(name: &str, folder: &str, target_path: Option<&str>) -> EntryKind {
     let nl = name.trim().to_ascii_lowercase();
     let fl = folder.trim().to_ascii_lowercase();
+
+    // Check Games first so game launchers/shortcuts (e.g. "Launch FORTNITE CMD", Steam, StarCraft II, C:\Games\...)
+    // always land in the dedicated Games tab instead of Apps or System tools.
+    let game_folders = [
+        "steam",
+        "battle.net",
+        "blizzard",
+        "epic games",
+        "riot games",
+        "ubisoft",
+        "gog galaxy",
+        "ea games",
+        "origin",
+        "starcraft",
+        "games",
+    ];
+    if game_folders.iter().any(|f| fl == *f || fl.contains(f)) {
+        return EntryKind::Game;
+    }
+
+    if let Some(tp) = target_path {
+        let tpl = tp.trim().to_ascii_lowercase();
+        let game_path_markers = [
+            "\\games\\",
+            "\\steam\\",
+            "\\steamapps\\",
+            "\\epic games\\",
+            "\\battle.net\\",
+            "\\blizzard\\",
+            "\\starcraft",
+            "\\riot games\\",
+            "\\ubisoft\\",
+            "\\gog galaxy\\",
+            "\\ea games\\",
+            "\\origin games\\",
+            "\\xboxgames\\",
+            "geforce now",
+        ];
+        if game_path_markers.iter().any(|m| tpl.contains(m)) {
+            return EntryKind::Game;
+        }
+    }
+
+    let game_name_hits = [
+        "steam",
+        "epic games",
+        "battle.net",
+        "geforce now",
+        "fortnite",
+        "starcraft",
+        "age of empires",
+        "minecraft",
+        "valorant",
+        "league of legends",
+        "diablo",
+        "overwatch",
+        "world of warcraft",
+        "counter-strike",
+        "dota ",
+        "rocket league",
+        "cyberpunk",
+        "elden ring",
+        "baldur",
+        "zelda",
+        "solitaire",
+        "xbox",
+        "gog galaxy",
+        "ubisoft connect",
+        "ea app",
+        "riot client",
+    ];
+    if game_name_hits.iter().any(|g| nl.contains(g)) {
+        return EntryKind::Game;
+    }
 
     let system_folders = [
         "administrative tools",
@@ -509,6 +584,22 @@ mod tests {
         );
         assert_eq!(
             classify_entry_kind("Google Chrome", "All Programs", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")),
+            EntryKind::App
+        );
+        assert_eq!(
+            classify_entry_kind("Launch FORTNITE CMD", "All Programs", Some("C:\\Program Files\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteClient.exe")),
+            EntryKind::Game
+        );
+        assert_eq!(
+            classify_entry_kind("fritchii", "Start Menu", Some("C:\\Games\\Legend of Zelda - Ocarina of Time\\fritchii.exe")),
+            EntryKind::Game
+        );
+        assert_eq!(
+            classify_entry_kind("Age of Empires II Definitive Edition", "Steam", None),
+            EntryKind::Game
+        );
+        assert_eq!(
+            classify_entry_kind("Gratitude games", "Chrome Apps", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe")),
             EntryKind::App
         );
     }

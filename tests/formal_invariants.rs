@@ -16,7 +16,11 @@ fn arb_source() -> impl Strategy<Value = EntrySource> {
 }
 
 fn arb_kind() -> impl Strategy<Value = EntryKind> {
-    prop_oneof![Just(EntryKind::App), Just(EntryKind::SystemTool)]
+    prop_oneof![
+        Just(EntryKind::App),
+        Just(EntryKind::Game),
+        Just(EntryKind::SystemTool),
+    ]
 }
 
 fn arb_entry() -> impl Strategy<Value = AppEntry> {

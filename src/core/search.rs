@@ -4,6 +4,7 @@ use crate::core::state::LauncherState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewTab {
     Apps,
+    Games,
     SystemTools,
 }
 
@@ -119,6 +120,7 @@ pub fn rank_entries(
             }
             let matches_tab = match tab {
                 ViewTab::Apps => entry.kind == EntryKind::App,
+                ViewTab::Games => entry.kind == EntryKind::Game,
                 ViewTab::SystemTools => entry.kind == EntryKind::SystemTool,
             };
             if !matches_tab {
@@ -199,6 +201,16 @@ mod tests {
         let entries = vec![
             app("a", "Postbox"),
             AppEntry {
+                id: "g".into(),
+                name: "StarCraft II".into(),
+                subtitle: "StarCraft II".into(),
+                launch: LaunchTarget::Shortcut("C:\\sc2.lnk".into()),
+                source: EntrySource::StartMenuCommon,
+                kind: EntryKind::Game,
+                icon_path: None,
+                keywords: String::new(),
+            },
+            AppEntry {
                 id: "b".into(),
                 name: "Component Services".into(),
                 subtitle: "Administrative Tools".into(),
@@ -213,6 +225,10 @@ mod tests {
         let apps_only = rank_entries(&entries, "", &st, ViewTab::Apps, SortOrder::MostUsed);
         assert_eq!(apps_only.len(), 1);
         assert_eq!(entries[apps_only[0].index].name, "Postbox");
+
+        let games_only = rank_entries(&entries, "", &st, ViewTab::Games, SortOrder::MostUsed);
+        assert_eq!(games_only.len(), 1);
+        assert_eq!(entries[games_only[0].index].name, "StarCraft II");
 
         let sys_only = rank_entries(&entries, "", &st, ViewTab::SystemTools, SortOrder::MostUsed);
         assert_eq!(sys_only.len(), 1);
