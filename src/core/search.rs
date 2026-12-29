@@ -62,19 +62,42 @@ fn score_single_token(token: &str, name_orig: &str, name_lower: &str) -> Option<
     None
 }
 
-/// Strict name-only reduction filter: every whitespace-separated query token must match
-/// the entry's name (exact, prefix, word prefix, acronym, or contiguous substring).
-pub fn score_match(query: &str, name: &str, _subtitle: &str) -> Option<i32> {
+/// Strict reduction filter: matches every whitespace-separated query token against the
+/// entry's name (highest score) or explicit keywords (for Windows Settings aliases like
+/// "remove program" -> "Add or remove programs"). Normal apps have empty keywords.
+pub fn score_match(query: &str, name: &str, keywords: &str) -> Option<i32> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return Some(0);
     }
     let nl = name.trim().to_ascii_lowercase();
-    if nl.is_empty() {
+    if !nl.is_empty() {
+        if let Some(full) = score_single_token(&q, name, &nl) {
+            return Some(full);
+        }
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        if tokens.len() > 1 {
+            let mut total = 0i32;
+            let mut all_hit = true;
+            for tok in &tokens {
+                if let Some(s) = score_single_token(tok, name, &nl) {
+                    total += s;
+                } else {
+                    all_hit = false;
+                    break;
+                }
+            }
+            if all_hit {
+                return Some(total / 2);
+            }
+        }
+    }
+    let kw = keywords.trim().to_ascii_lowercase();
+    if kw.is_empty() {
         return None;
     }
-    if let Some(full) = score_single_token(&q, name, &nl) {
-        return Some(full);
+    if let Some(full) = score_single_token(&q, keywords, &kw) {
+        return Some((full * 3) / 4);
     }
     let tokens: Vec<&str> = q.split_whitespace().collect();
     if tokens.len() <= 1 {
@@ -82,9 +105,9 @@ pub fn score_match(query: &str, name: &str, _subtitle: &str) -> Option<i32> {
     }
     let mut total = 0i32;
     for tok in tokens {
-        total += score_single_token(tok, name, &nl)?;
+        total += score_single_token(tok, keywords, &kw)?;
     }
-    Some(total / 2)
+    Some((total * 3) / 8)
 }
 
 pub fn rank_entries(
@@ -98,15 +121,19 @@ pub fn rank_entries(
     let mut ranked = Vec::with_capacity(entries.len());
 
     for (index, entry) in entries.iter().enumerate() {
-        if entry.source == EntrySource::System && tab == ViewTab::Apps {
-            continue;
-        }
-        let matches_tab = match tab {
-            ViewTab::Apps => entry.kind == EntryKind::App,
-            ViewTab::SystemTools => entry.kind == EntryKind::SystemTool,
-        };
-        if !matches_tab {
-            continue;
+        // When browsing (empty search), strictly separate Apps from System tools & Settings.
+        // When actively searching, search across Apps, System tools, and Windows Settings together.
+        if trimmed.is_empty() {
+            if entry.source == EntrySource::System && tab == ViewTab::Apps {
+                continue;
+            }
+            let matches_tab = match tab {
+                ViewTab::Apps => entry.kind == EntryKind::App,
+                ViewTab::SystemTools => entry.kind == EntryKind::SystemTool,
+            };
+            if !matches_tab {
+                continue;
+            }
         }
         let is_pinned = state.is_pinned(&entry.id);
         let launches = state.launch_count(&entry.id).min(500_000) as i32;
@@ -119,11 +146,12 @@ pub fn rank_entries(
                 SortOrder::Alphabetical => 0,
             }
         } else {
-            let Some(m) = score_match(trimmed, &entry.name, &entry.subtitle) else {
+            let Some(m) = score_match(trimmed, &entry.name, &entry.keywords) else {
                 continue;
             };
             let pin_boost = if is_pinned { 400 } else { 0 };
-            m + pin_boost + state.frecency_bonus(&entry.id)
+            let app_boost = if entry.kind == EntryKind::App { 150 } else { 0 };
+            m + pin_boost + app_boost + state.frecency_bonus(&entry.id)
         };
         ranked.push(RankedEntry {
             index,
@@ -172,6 +200,7 @@ mod tests {
             source: EntrySource::StartMenuUser,
             kind: EntryKind::App,
             icon_path: None,
+            keywords: String::new(),
         }
     }
 
@@ -187,6 +216,7 @@ mod tests {
                 source: EntrySource::StartMenuCommon,
                 kind: EntryKind::SystemTool,
                 icon_path: None,
+                keywords: String::new(),
             },
         ];
         let st = LauncherState::default();
@@ -197,6 +227,28 @@ mod tests {
         let sys_only = rank_entries(&entries, "", &st, ViewTab::SystemTools, SortOrder::MostUsed);
         assert_eq!(sys_only.len(), 1);
         assert_eq!(entries[sys_only[0].index].name, "Component Services");
+    }
+
+    #[test]
+    fn searching_finds_windows_settings_pages_even_from_apps_tab() {
+        let mut entries = vec![app("chrome", "Google Chrome")];
+        entries.extend(crate::core::model::windows_settings_entries());
+        let st = LauncherState::default();
+
+        // Empty query on Apps tab must not show Settings pages
+        let browse = rank_entries(&entries, "", &st, ViewTab::Apps, SortOrder::MostUsed);
+        assert_eq!(browse.len(), 1);
+        assert_eq!(entries[browse[0].index].name, "Google Chrome");
+
+        // Searching "windows update" finds Windows Update at #1
+        let wu = rank_entries(&entries, "windows update", &st, ViewTab::Apps, SortOrder::MostUsed);
+        assert!(!wu.is_empty());
+        assert_eq!(entries[wu[0].index].name, "Windows Update");
+
+        // Searching "remove program" finds Add or remove programs at #1
+        let rp = rank_entries(&entries, "remove program", &st, ViewTab::Apps, SortOrder::MostUsed);
+        assert!(!rp.is_empty());
+        assert_eq!(entries[rp[0].index].name, "Add or remove programs");
     }
 
     #[test]

@@ -25,6 +25,7 @@ fn run_self_test() -> Result<String, String> {
             source: EntrySource::StartMenuUser,
             kind: EntryKind::App,
             icon_path: None,
+            keywords: String::new(),
         },
         AppEntry {
             id: "a:2".into(),
@@ -34,6 +35,7 @@ fn run_self_test() -> Result<String, String> {
             source: EntrySource::AppsFolder,
             kind: EntryKind::App,
             icon_path: None,
+            keywords: String::new(),
         },
         AppEntry {
             id: "a:3".into(),
@@ -43,6 +45,7 @@ fn run_self_test() -> Result<String, String> {
             source: EntrySource::RustTools,
             kind: EntryKind::App,
             icon_path: None,
+            keywords: String::new(),
         },
     ];
     let dedup = deduplicate_entries(sample);
@@ -160,6 +163,7 @@ mod win_app {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::env;
+    use std::ffi::c_void;
     use std::fs;
     use std::mem::size_of;
     use std::os::windows::process::CommandExt;
@@ -173,27 +177,29 @@ mod win_app {
 
     use crate::VERSION;
     use ruststart::core::model::{
-        classify_entry_kind, deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource,
-        LaunchTarget, SystemAction,
+        classify_entry_kind, deduplicate_entries, is_junk_shortcut, windows_settings_entries,
+        AppEntry, EntrySource, LaunchTarget, SystemAction,
     };
     use ruststart::core::search::{rank_entries, RankedEntry, SortOrder, ViewTab};
     use ruststart::core::state::{load_app_cache, save_app_cache, LauncherState};
 
+    use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT,
-        MAX_PATH, POINT, RECT, WPARAM,
+        MAX_PATH, POINT, RECT, SIZE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-        InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkColor, SetBkMode,
-        SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-        DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-        DT_VCENTER, DT_WORDBREAK, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT,
-        OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+        BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+        CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
+        FillRect, GetObjectW, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject,
+        SetBkColor, SetBkMode, SetTextColor, UpdateWindow, BITMAP, CLEARTYPE_QUALITY,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+        DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_MEDIUM, FW_NORMAL,
+        FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+        SRCCOPY, TRANSPARENT,
     };
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
@@ -218,15 +224,15 @@ mod win_app {
         ExtractIconExW, SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CallNextHookEx, CallWindowProcW, CreatePopupMenu, CreateWindowExW,
-        DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, DrawIconEx, FindWindowExW,
-        FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, GetWindowTextW,
-        LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-        SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-        SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
-        UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, EN_CHANGE, ES_AUTOHSCROLL,
-        GWLP_WNDPROC, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW, IDYES, KBDLLHOOKSTRUCT,
-        MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+        AppendMenuW, CallNextHookEx, CallWindowProcW, CreateIconIndirect, CreatePopupMenu,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, DrawIconEx,
+        FindWindowExW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect,
+        GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+        SetWindowTextW, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
+        TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, EN_CHANGE,
+        ES_AUTOHSCROLL, GWLP_WNDPROC, HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDYES,
+        KBDLLHOOKSTRUCT, MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
         MSLLHOOKSTRUCT, MSG, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
         TPM_RIGHTBUTTON, WA_INACTIVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_COMMAND,
         WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
@@ -660,6 +666,7 @@ mod win_app {
                 source,
                 kind,
                 icon_path: None,
+                keywords: String::new(),
             });
         }
     }
@@ -690,7 +697,10 @@ function Rot13([string]$s) {
   }
   return (-join $c)
 }
-$apps = @(Get-StartApps | Select-Object Name, AppID)
+$apps = @(Get-StartApps | Where-Object {
+  $id = [string]$_.AppID
+  if ($id -match '^[A-Za-z]:\\') { Test-Path -LiteralPath $id } else { $true }
+} | Select-Object Name, AppID)
 $lnks = @{}
 if ($LnkList -and (Test-Path -LiteralPath $LnkList)) {
   $ws = New-Object -ComObject WScript.Shell
@@ -780,6 +790,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                     source: EntrySource::AppsFolder,
                     kind,
                     icon_path: None,
+                    keywords: String::new(),
                 });
             }
         }
@@ -856,7 +867,96 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                 &mut entries,
             );
         }
+        entries.extend(windows_settings_entries());
         deduplicate_entries(entries)
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ShellItemImageFactoryVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_image: unsafe extern "system" fn(*mut c_void, SIZE, i32, *mut HBITMAP) -> i32,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHCreateItemFromParsingName(
+            psz_path: *const u16,
+            pbc: *mut c_void,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    const IID_ISHELL_ITEM_IMAGE_FACTORY: GUID = GUID {
+        data1: 0xbcc1_8b79,
+        data2: 0xba16,
+        data3: 0x442f,
+        data4: [0x80, 0xc4, 0x8a, 0x59, 0xc3, 0x0c, 0x46, 0x3b],
+    };
+
+    const SETTINGS_AUMID: &str =
+        "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+
+    fn extract_appsfolder_icon(aumid: &str) -> usize {
+        let parsing = format!("shell:AppsFolder\\{aumid}");
+        let wide = to_wide(&parsing);
+        unsafe {
+            let mut factory: *mut c_void = null_mut();
+            let hr = SHCreateItemFromParsingName(
+                wide.as_ptr(),
+                null_mut(),
+                &IID_ISHELL_ITEM_IMAGE_FACTORY,
+                &mut factory,
+            );
+            if hr < 0 || factory.is_null() {
+                return 0;
+            }
+            let vtbl = *(factory as *const *const ShellItemImageFactoryVtbl);
+            let mut hbmp: HBITMAP = null_mut();
+            // SIIGBF_ICONONLY (0x04) gives clean transparent UWP/Store/PWA icons with no shortcut arrows
+            let mut img_hr =
+                ((*vtbl).get_image)(factory, SIZE { cx: 64, cy: 64 }, 0x04, &mut hbmp);
+            if img_hr < 0 || hbmp.is_null() {
+                img_hr = ((*vtbl).get_image)(factory, SIZE { cx: 64, cy: 64 }, 0x00, &mut hbmp);
+            }
+            ((*vtbl).release)(factory);
+            if img_hr < 0 || hbmp.is_null() {
+                return 0;
+            }
+            let mut bm: BITMAP = std::mem::zeroed();
+            let got = GetObjectW(
+                hbmp,
+                size_of::<BITMAP>() as i32,
+                (&mut bm as *mut BITMAP).cast(),
+            );
+            let (w, h) = if got != 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
+                (bm.bmWidth, bm.bmHeight)
+            } else {
+                (64, 64)
+            };
+            let mask = CreateBitmap(w, h, 1, 1, null());
+            let ii = ICONINFO {
+                fIcon: 1,
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: mask,
+                hbmColor: hbmp,
+            };
+            let hicon = CreateIconIndirect(&ii);
+            if !mask.is_null() {
+                DeleteObject(mask);
+            }
+            DeleteObject(hbmp);
+            if hicon.is_null() {
+                0
+            } else {
+                hicon as usize
+            }
+        }
     }
 
     fn load_icon_from_spec(spec: &str) -> usize {
@@ -917,10 +1017,12 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                 return h;
             }
         }
-        if let LaunchTarget::Shortcut(ref path) = entry.launch {
-            return load_icon_from_spec(path);
+        match &entry.launch {
+            LaunchTarget::Shortcut(path) => load_icon_from_spec(path),
+            LaunchTarget::AppModelId(aumid) => extract_appsfolder_icon(aumid),
+            LaunchTarget::Uri(_) => extract_appsfolder_icon(SETTINGS_AUMID),
+            LaunchTarget::SystemAction(_) => 0,
         }
-        0
     }
 
     fn spawn_full_index_refresh(
@@ -1417,6 +1519,18 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                         verb.as_ptr(),
                         exe.as_ptr(),
                         args.as_ptr(),
+                        null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                LaunchTarget::Uri(uri) => {
+                    let verb = to_wide("open");
+                    let target = to_wide(uri);
+                    ShellExecuteW(
+                        null_mut(),
+                        verb.as_ptr(),
+                        target.as_ptr(),
+                        null(),
                         null(),
                         SW_SHOWNORMAL,
                     );
@@ -2025,9 +2139,14 @@ Start-Process "ms-settings:appsfeatures"
                 let l3 = to_wide("Open File Location");
                 AppendMenuW(menu, MF_STRING, IDM_ROW_LOCATION, l3.as_ptr());
             }
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            let l4 = to_wide("Uninstall...");
-            AppendMenuW(menu, MF_STRING, IDM_ROW_UNINSTALL, l4.as_ptr());
+            if matches!(
+                entry_clone.launch,
+                LaunchTarget::Shortcut(_) | LaunchTarget::AppModelId(_)
+            ) {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                let l4 = to_wide("Uninstall...");
+                AppendMenuW(menu, MF_STRING, IDM_ROW_UNINSTALL, l4.as_ptr());
+            }
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | 0x0100, pt.x, pt.y, 0, hwnd, null()) as usize;

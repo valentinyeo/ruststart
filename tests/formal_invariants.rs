@@ -35,6 +35,7 @@ fn arb_entry() -> impl Strategy<Value = AppEntry> {
             source,
             kind,
             icon_path: None,
+            keywords: String::new(),
         })
 }
 
@@ -65,7 +66,9 @@ proptest! {
         }
         for r in &ranked {
             prop_assert!(r.index < dedup.len());
-            prop_assert_eq!(dedup[r.index].kind, EntryKind::App);
+            if query.trim().is_empty() {
+                prop_assert_eq!(dedup[r.index].kind, EntryKind::App);
+            }
         }
     }
 

@@ -46,6 +46,7 @@ pub enum SystemAction {
 pub enum LaunchTarget {
     Shortcut(String),
     AppModelId(String),
+    Uri(String),
     SystemAction(SystemAction),
 }
 
@@ -60,6 +61,8 @@ pub struct AppEntry {
     pub kind: EntryKind,
     #[serde(default)]
     pub icon_path: Option<String>,
+    #[serde(default)]
+    pub keywords: String,
 }
 
 impl AppEntry {
@@ -203,6 +206,7 @@ pub fn builtin_system_entries() -> Vec<AppEntry> {
             source: EntrySource::System,
             kind: EntryKind::SystemTool,
             icon_path: None,
+            keywords: "windows settings control panel preferences".to_string(),
         },
         AppEntry {
             id: "sys:explorer".to_string(),
@@ -212,6 +216,7 @@ pub fn builtin_system_entries() -> Vec<AppEntry> {
             source: EntrySource::System,
             kind: EntryKind::SystemTool,
             icon_path: None,
+            keywords: "files folders explorer".to_string(),
         },
         AppEntry {
             id: "sys:taskmgr".to_string(),
@@ -221,6 +226,7 @@ pub fn builtin_system_entries() -> Vec<AppEntry> {
             source: EntrySource::System,
             kind: EntryKind::SystemTool,
             icon_path: None,
+            keywords: "processes cpu ram performance task manager".to_string(),
         },
         AppEntry {
             id: "sys:terminal".to_string(),
@@ -230,8 +236,219 @@ pub fn builtin_system_entries() -> Vec<AppEntry> {
             source: EntrySource::System,
             kind: EntryKind::SystemTool,
             icon_path: None,
+            keywords: "console shell terminal".to_string(),
         },
     ]
+}
+
+pub fn windows_settings_entries() -> Vec<AppEntry> {
+    let items: &[(&str, &str, &str, &str)] = &[
+        (
+            "windowsupdate",
+            "Windows Update",
+            "ms-settings:windowsupdate",
+            "windows update check for updates patches system update",
+        ),
+        (
+            "appsfeatures",
+            "Add or remove programs",
+            "ms-settings:appsfeatures",
+            "remove program uninstall apps installed apps features appwiz",
+        ),
+        (
+            "defaultapps",
+            "Default apps",
+            "ms-settings:defaultapps",
+            "default apps browser email file associations",
+        ),
+        (
+            "startupapps",
+            "Startup Apps",
+            "ms-settings:startupapps",
+            "startup apps boot autostart login programs",
+        ),
+        (
+            "display",
+            "Display settings",
+            "ms-settings:display",
+            "display monitor screen resolution scale refresh rate night light brightness",
+        ),
+        (
+            "sound",
+            "Sound settings",
+            "ms-settings:sound",
+            "sound audio volume microphone speaker output input mixer",
+        ),
+        (
+            "bluetooth",
+            "Bluetooth & devices",
+            "ms-settings:bluetooth",
+            "bluetooth devices headphones pair wireless",
+        ),
+        (
+            "wifi",
+            "Wi-Fi settings",
+            "ms-settings:network-wifi",
+            "wifi wi-fi wireless internet network",
+        ),
+        (
+            "network",
+            "Network & internet",
+            "ms-settings:network-status",
+            "network internet ethernet ip dns connection",
+        ),
+        (
+            "vpn",
+            "VPN settings",
+            "ms-settings:network-vpn",
+            "vpn tunnel wireguard private network",
+        ),
+        (
+            "proxy",
+            "Proxy settings",
+            "ms-settings:network-proxy",
+            "proxy server network",
+        ),
+        (
+            "powersleep",
+            "Power & battery",
+            "ms-settings:powersleep",
+            "power battery sleep screen timeout lid energy",
+        ),
+        (
+            "storage",
+            "Storage settings",
+            "ms-settings:storagesense",
+            "storage disk space cleanup drive",
+        ),
+        (
+            "printers",
+            "Printers & scanners",
+            "ms-settings:printers",
+            "printers scanners print device",
+        ),
+        (
+            "mouse",
+            "Mouse settings",
+            "ms-settings:mousetouchpad",
+            "mouse pointer cursor scroll speed sensitivity",
+        ),
+        (
+            "touchpad",
+            "Touchpad settings",
+            "ms-settings:devices-touchpad",
+            "touchpad trackpad gestures",
+        ),
+        (
+            "typing",
+            "Keyboard & typing",
+            "ms-settings:typing",
+            "keyboard typing autocorrect spell check",
+        ),
+        (
+            "colors",
+            "Colors & theme",
+            "ms-settings:colors",
+            "dark mode light mode theme accent colors personalization",
+        ),
+        (
+            "taskbar",
+            "Taskbar settings",
+            "ms-settings:taskbar",
+            "taskbar auto hide start button system tray",
+        ),
+        (
+            "background",
+            "Background & wallpaper",
+            "ms-settings:personalization-background",
+            "wallpaper background desktop picture",
+        ),
+        (
+            "lockscreen",
+            "Lock screen",
+            "ms-settings:lockscreen",
+            "lock screen screensaver",
+        ),
+        (
+            "notifications",
+            "Notifications",
+            "ms-settings:notifications",
+            "notifications do not disturb focus assist alerts",
+        ),
+        (
+            "clipboard",
+            "Clipboard settings",
+            "ms-settings:clipboard",
+            "clipboard history copy paste sync",
+        ),
+        (
+            "dateandtime",
+            "Date & time",
+            "ms-settings:dateandtime",
+            "date time clock timezone sync",
+        ),
+        (
+            "regionlanguage",
+            "Language & region",
+            "ms-settings:regionlanguage",
+            "language region keyboard layout locale",
+        ),
+        (
+            "privacy",
+            "Privacy & security",
+            "ms-settings:privacy",
+            "privacy security permissions camera microphone location",
+        ),
+        (
+            "windowsdefender",
+            "Windows Security",
+            "ms-settings:windowsdefender",
+            "windows security defender antivirus firewall virus",
+        ),
+        (
+            "signinoptions",
+            "Accounts & sign-in",
+            "ms-settings:signinoptions",
+            "accounts sign in password pin windows hello user",
+        ),
+        (
+            "about",
+            "About your PC",
+            "ms-settings:about",
+            "about pc specs ram cpu windows version rename computer",
+        ),
+        (
+            "developers",
+            "For developers",
+            "ms-settings:developers",
+            "developer mode sudo terminal settings",
+        ),
+        (
+            "multitasking",
+            "Multitasking",
+            "ms-settings:multitasking",
+            "multitasking snap windows alt tab virtual desktop",
+        ),
+        (
+            "recovery",
+            "Recovery",
+            "ms-settings:recovery",
+            "recovery reset pc startup repair",
+        ),
+    ];
+    items
+        .iter()
+        .map(|(slug, name, uri, kw)| AppEntry {
+            id: format!("settings:{slug}"),
+            name: (*name).to_string(),
+            subtitle: "Windows Settings".to_string(),
+            launch: LaunchTarget::Uri((*uri).to_string()),
+            source: EntrySource::System,
+            kind: EntryKind::SystemTool,
+            icon_path: None,
+            keywords: (*kw).to_string(),
+        })
+        .collect()
 }
 
 /// Deduplicate entries by case-insensitive display name, keeping the highest-priority source.
@@ -306,6 +523,7 @@ mod tests {
             source: EntrySource::AppsFolder,
             kind: EntryKind::App,
             icon_path: None,
+            keywords: String::new(),
         };
         let b = AppEntry {
             id: "lnk:rustram".into(),
@@ -315,6 +533,7 @@ mod tests {
             source: EntrySource::StartMenuUser,
             kind: EntryKind::App,
             icon_path: None,
+            keywords: String::new(),
         };
         let dedup = deduplicate_entries(vec![a, b]);
         assert_eq!(dedup.len(), 1);
