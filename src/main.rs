@@ -199,8 +199,7 @@ mod win_app {
         VK_RETURN, VK_RIGHT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::Shell::{
-        SHGetFileInfoW, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-        NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+        SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CallNextHookEx, CallWindowProcW, CreatePopupMenu, CreateWindowExW,
@@ -225,14 +224,11 @@ mod win_app {
     const EM_SETCUEBANNER: u32 = 0x1501;
     const DWMWCP_ROUND: u32 = 2;
 
-    const TRAY_ID: u32 = 1;
-    const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_TOGGLE_SHOW: u32 = WM_APP + 2;
     const WM_APPS_READY: u32 = WM_APP + 3;
 
     const HK_OPEN: i32 = 1;
 
-    const IDM_OPEN: usize = 1001;
     const IDM_POS_LEFT: usize = 1002;
     const IDM_POS_CENTER: usize = 1003;
     const IDM_REFRESH: usize = 1004;
@@ -558,8 +554,6 @@ mod win_app {
         hwnd: HWND,
         edit_hwnd: HWND,
         old_edit_proc: WNDPROC,
-        app_icon: HICON,
-        tray_added: bool,
         dpi: i32,
         light: bool,
         br_input: HBRUSH,
@@ -1051,37 +1045,6 @@ mod win_app {
             self.rebuild_ranked();
             Some(self.hwnd)
         }
-
-        fn add_tray(&mut self) {
-            unsafe {
-                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = self.hwnd;
-                nid.uID = TRAY_ID;
-                nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-                nid.uCallbackMessage = WM_TRAYICON;
-                nid.hIcon = self.app_icon;
-                let tip = to_wide("RustStart (Alt+Space)");
-                let copy_len = tip.len().min(nid.szTip.len() - 1);
-                nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-                Shell_NotifyIconW(NIM_ADD, &nid);
-                self.tray_added = true;
-            }
-        }
-
-        fn remove_tray(&mut self) {
-            if !self.tray_added {
-                return;
-            }
-            unsafe {
-                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = self.hwnd;
-                nid.uID = TRAY_ID;
-                Shell_NotifyIconW(NIM_DELETE, &nid);
-            }
-            self.tray_added = false;
-        }
     }
 
     fn execute_system_action(hwnd: HWND, action: SystemAction) {
@@ -1513,79 +1476,77 @@ mod win_app {
         DeleteObject(border_pen);
     }
 
-    unsafe fn show_tray_menu(hwnd: HWND) {
+    unsafe fn show_options_menu(hwnd: HWND) {
         let Some((pos_left, auto)) = with_app(|a| (a.state.position != "center", is_autostart_enabled())) else {
             return;
         };
+        with_app(|a| a.suppress_blur = true);
         let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        let hdr = to_wide(&format!("RustStart v{VERSION}"));
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        let open_w = to_wide("Open Launcher (Win / Alt+Space)");
-        AppendMenuW(menu, MF_STRING, IDM_OPEN, open_w.as_ptr());
-        let cap_w = to_wide("Capture Windows Key & Start Button");
-        let cap_on = CAPTURE_WIN_KEY.load(Ordering::Relaxed);
-        AppendMenuW(menu, MF_STRING | if cap_on { MF_CHECKED } else { 0 }, IDM_CAPTURE_WIN, cap_w.as_ptr());
-        let ref_w = to_wide("Refresh App Index (F5)");
-        AppendMenuW(menu, MF_STRING, IDM_REFRESH, ref_w.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        let pl_w = to_wide("Position: Bottom Left");
-        AppendMenuW(menu, MF_STRING | if pos_left { MF_CHECKED } else { 0 }, IDM_POS_LEFT, pl_w.as_ptr());
-        let pc_w = to_wide("Position: Center");
-        AppendMenuW(menu, MF_STRING | if !pos_left { MF_CHECKED } else { 0 }, IDM_POS_CENTER, pc_w.as_ptr());
-        let au_w = to_wide("Start on Boot");
-        AppendMenuW(menu, MF_STRING | if auto { MF_CHECKED } else { 0 }, IDM_AUTOSTART, au_w.as_ptr());
-        let dir_w = to_wide("Open Config Folder");
-        AppendMenuW(menu, MF_STRING, IDM_OPEN_DIR, dir_w.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        let ex_w = to_wide("Exit");
-        AppendMenuW(menu, MF_STRING, IDM_EXIT, ex_w.as_ptr());
+        if !menu.is_null() {
+            let hdr = to_wide(&format!("RustStart v{VERSION}"));
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let cap_w = to_wide("Capture Windows Key & Start Button");
+            let cap_on = CAPTURE_WIN_KEY.load(Ordering::Relaxed);
+            AppendMenuW(menu, MF_STRING | if cap_on { MF_CHECKED } else { 0 }, IDM_CAPTURE_WIN, cap_w.as_ptr());
+            let ref_w = to_wide("Refresh App Index (F5)");
+            AppendMenuW(menu, MF_STRING, IDM_REFRESH, ref_w.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let pl_w = to_wide("Position: Above Start");
+            AppendMenuW(menu, MF_STRING | if pos_left { MF_CHECKED } else { 0 }, IDM_POS_LEFT, pl_w.as_ptr());
+            let pc_w = to_wide("Position: Center");
+            AppendMenuW(menu, MF_STRING | if !pos_left { MF_CHECKED } else { 0 }, IDM_POS_CENTER, pc_w.as_ptr());
+            let au_w = to_wide("Start on Boot");
+            AppendMenuW(menu, MF_STRING | if auto { MF_CHECKED } else { 0 }, IDM_AUTOSTART, au_w.as_ptr());
+            let dir_w = to_wide("Open Config Folder");
+            AppendMenuW(menu, MF_STRING, IDM_OPEN_DIR, dir_w.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let ex_w = to_wide("Exit RustStart");
+            AppendMenuW(menu, MF_STRING, IDM_EXIT, ex_w.as_ptr());
 
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | 0x0100, pt.x, pt.y, 0, hwnd, null()) as usize;
-        DestroyMenu(menu);
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | 0x0100, pt.x, pt.y, 0, hwnd, null()) as usize;
+            DestroyMenu(menu);
 
-        match cmd {
-            IDM_OPEN => show_launcher_outer(),
-            IDM_CAPTURE_WIN => {
-                let prev = CAPTURE_WIN_KEY.load(Ordering::Relaxed);
-                CAPTURE_WIN_KEY.store(!prev, Ordering::SeqCst);
+            match cmd {
+                IDM_CAPTURE_WIN => {
+                    let prev = CAPTURE_WIN_KEY.load(Ordering::Relaxed);
+                    CAPTURE_WIN_KEY.store(!prev, Ordering::SeqCst);
+                }
+                IDM_REFRESH => {
+                    with_app(|a| {
+                        spawn_full_index_refresh(a.hwnd, Arc::clone(&a.pending), a.cache_path.clone());
+                    });
+                }
+                IDM_POS_LEFT => {
+                    with_app(|a| {
+                        a.state.position = "left".to_string();
+                        let _ = a.state.save_atomic(&a.state_path);
+                    });
+                }
+                IDM_POS_CENTER => {
+                    with_app(|a| {
+                        a.state.position = "center".to_string();
+                        let _ = a.state.save_atomic(&a.state_path);
+                    });
+                }
+                IDM_AUTOSTART => set_autostart(!is_autostart_enabled()),
+                IDM_OPEN_DIR => {
+                    hide_launcher_outer();
+                    let dir = LauncherState::default_dir();
+                    let _ = fs::create_dir_all(&dir);
+                    let verb = to_wide("open");
+                    let p = to_wide(&dir.to_string_lossy());
+                    ShellExecuteW(null_mut(), verb.as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                }
+                IDM_EXIT => {
+                    PostMessageW(hwnd, WM_DESTROY, 0, 0);
+                }
+                _ => {}
             }
-            IDM_REFRESH => {
-                with_app(|a| {
-                    spawn_full_index_refresh(a.hwnd, Arc::clone(&a.pending), a.cache_path.clone());
-                });
-            }
-            IDM_POS_LEFT => {
-                with_app(|a| {
-                    a.state.position = "left".to_string();
-                    let _ = a.state.save_atomic(&a.state_path);
-                });
-            }
-            IDM_POS_CENTER => {
-                with_app(|a| {
-                    a.state.position = "center".to_string();
-                    let _ = a.state.save_atomic(&a.state_path);
-                });
-            }
-            IDM_AUTOSTART => set_autostart(!is_autostart_enabled()),
-            IDM_OPEN_DIR => {
-                let dir = LauncherState::default_dir();
-                let _ = fs::create_dir_all(&dir);
-                let verb = to_wide("open");
-                let p = to_wide(&dir.to_string_lossy());
-                ShellExecuteW(null_mut(), verb.as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL);
-            }
-            IDM_EXIT => {
-                PostMessageW(hwnd, WM_DESTROY, 0, 0);
-            }
-            _ => {}
         }
+        with_app(|a| a.suppress_blur = false);
     }
 
     unsafe fn show_row_context_menu(hwnd: HWND, tile_idx: usize) {
@@ -1754,15 +1715,6 @@ mod win_app {
         lp: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_TRAYICON => {
-                let ev = (lp as usize & 0xFFFF) as u32;
-                if ev == WM_LBUTTONUP {
-                    toggle_launcher_outer();
-                } else if ev == WM_RBUTTONUP {
-                    show_tray_menu(hwnd);
-                }
-                return 0;
-            }
             WM_TOGGLE_SHOW => {
                 toggle_launcher_outer();
                 return 0;
@@ -1933,6 +1885,8 @@ mod win_app {
                 let pt = point_from_lparam(lp);
                 if let Some(tile) = with_app(|a| a.hit_tile(pt)).flatten() {
                     show_row_context_menu(hwnd, tile);
+                } else {
+                    show_options_menu(hwnd);
                 }
                 return 0;
             }
@@ -1966,7 +1920,6 @@ mod win_app {
             }
             WM_DESTROY => {
                 with_app(|a| {
-                    a.remove_tray();
                     for (_, h) in a.icon_cache.drain() {
                         if !h.is_null() {
                             DestroyIcon(h);
@@ -2110,8 +2063,6 @@ mod win_app {
                 hwnd,
                 edit_hwnd,
                 old_edit_proc,
-                app_icon,
-                tray_added: false,
                 dpi,
                 light: false,
                 br_input: null_mut(),
@@ -2139,7 +2090,6 @@ mod win_app {
             };
             app.update_theme_resources();
             app.rebuild_ranked();
-            app.add_tray();
 
             APP.with(|cell| {
                 *cell.borrow_mut() = Some(app);
