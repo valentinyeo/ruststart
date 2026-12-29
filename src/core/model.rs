@@ -8,6 +8,7 @@ pub enum EntryKind {
     App,
     Game,
     SystemTool,
+    Windows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -110,13 +111,13 @@ pub fn is_junk_shortcut(name: &str) -> bool {
     lower.ends_with(" help") || lower.ends_with(" website")
 }
 
-/// Classify whether a Start Menu entry belongs in User Apps, Games, or System Tools & Scripts.
-pub fn classify_entry_kind(name: &str, folder: &str, target_path: Option<&str>) -> EntryKind {
+/// Classify whether an entry belongs in Apps, Games, Tools, or Windows (inbox apps & Settings).
+pub fn classify_entry_kind(name: &str, folder: &str, target_or_aumid: Option<&str>) -> EntryKind {
     let nl = name.trim().to_ascii_lowercase();
     let fl = folder.trim().to_ascii_lowercase();
 
-    // Check Games first so game launchers/shortcuts (e.g. "Launch FORTNITE CMD", Steam, StarCraft II, C:\Games\...)
-    // always land in the dedicated Games tab instead of Apps or System tools.
+    // 1. Games first so game launchers/shortcuts (e.g. "Launch FORTNITE CMD", Steam, StarCraft II, C:\Games\...)
+    // always land in the dedicated Games tab.
     let game_folders = [
         "steam",
         "battle.net",
@@ -134,7 +135,7 @@ pub fn classify_entry_kind(name: &str, folder: &str, target_path: Option<&str>) 
         return EntryKind::Game;
     }
 
-    if let Some(tp) = target_path {
+    if let Some(tp) = target_or_aumid {
         let tpl = tp.trim().to_ascii_lowercase();
         let game_path_markers = [
             "\\games\\",
@@ -151,6 +152,8 @@ pub fn classify_entry_kind(name: &str, folder: &str, target_path: Option<&str>) 
             "\\origin games\\",
             "\\xboxgames\\",
             "geforce now",
+            "microsoft.gamingapp",
+            "microsoft.xbox",
         ];
         if game_path_markers.iter().any(|m| tpl.contains(m)) {
             return EntryKind::Game;
@@ -189,25 +192,25 @@ pub fn classify_entry_kind(name: &str, folder: &str, target_path: Option<&str>) 
         return EntryKind::Game;
     }
 
-    let system_folders = [
+    // 2. Tools & scripts (terminals, debuggers, admin tools, custom .bat/.ps1/.cmd scripts)
+    let tool_folders = [
         "administrative tools",
         "system tools",
         "windows tools",
-        "accessories",
-        "accessibility",
         "windows powershell",
         "startup",
         "optional",
         "battery charge limit",
     ];
-    if system_folders.iter().any(|f| fl == *f || fl.contains(f)) {
+    if tool_folders.iter().any(|f| fl == *f || fl.contains(f)) {
         return EntryKind::SystemTool;
     }
 
-    let system_name_hits = [
+    let tool_name_hits = [
         "administrative tools",
         "component services",
         "computer management",
+        "local security policy",
         "odbc data sources",
         "registry editor",
         "resource monitor",
@@ -215,17 +218,18 @@ pub fn classify_entry_kind(name: &str, folder: &str, target_path: Option<&str>) 
         "recoverydrive",
         "system configuration",
         "system information",
-        "memory diagnostics",
+        "memory diagnostic",
         "iscsi initiator",
         "security configuration",
+        "windows defender firewall",
         "disk cleanup",
         "defragment",
         "event viewer",
         "task scheduler",
-        "character map",
         "command prompt",
-        "control panel",
         "powershell",
+        "windbg",
+        "visual studio installer",
         "debugging terminal",
         "no uac",
         "charge to ",
@@ -240,12 +244,19 @@ pub fn classify_entry_kind(name: &str, folder: &str, target_path: Option<&str>) 
         "git bash",
         "git gui",
         "acpiecnl",
+        "codex usage monitor",
     ];
-    if nl == "run" || nl == "services" || nl == "service" || system_name_hits.iter().any(|s| nl.contains(s)) {
+    if nl == "run"
+        || nl == "services"
+        || nl == "service"
+        || nl == "terminal"
+        || nl == "windows terminal"
+        || tool_name_hits.iter().any(|s| nl.contains(s))
+    {
         return EntryKind::SystemTool;
     }
 
-    if let Some(tp) = target_path {
+    if let Some(tp) = target_or_aumid {
         let tpl = tp.trim().to_ascii_lowercase();
         let script_exts = [".bat", ".cmd", ".ps1", ".vbs", ".js", ".msc", ".cpl"];
         if script_exts.iter().any(|ext| tpl.ends_with(ext)) {
@@ -266,6 +277,83 @@ pub fn classify_entry_kind(name: &str, folder: &str, target_path: Option<&str>) 
         if script_hosts.contains(&fname) {
             return EntryKind::SystemTool;
         }
+        if tpl.starts_with("microsoft.windbg_")
+            || tpl.starts_with("microsoft.windowsterminal_")
+            || tpl.starts_with("microsoft.visualstudio.installer")
+        {
+            return EntryKind::SystemTool;
+        }
+    }
+
+    // 3. Built-in Windows / Microsoft inbox apps (Calculator, Notepad, Settings, Store, Photos, Paint, etc.)
+    if let Some(tp) = target_or_aumid {
+        let tpl = tp.trim().to_ascii_lowercase();
+        let windows_aumid_prefixes = [
+            "microsoft.windows",
+            "microsoftwindows.",
+            "windows.immersivecontrolpanel",
+            "microsoft.sechealthui",
+            "microsoft.paint",
+            "microsoft.mspaint",
+            "microsoft.screensketch",
+            "microsoft.microsoftstickynotes",
+            "microsoft.gethelp",
+            "microsoft.yourphone",
+            "microsoft.bingweather",
+            "microsoft.zunemusic",
+            "microsoft.zunevideo",
+            "microsoft.todos",
+            "microsoft.copilot",
+            "microsoft.microsoftedge",
+            "clipchamp.clipchamp",
+        ];
+        if windows_aumid_prefixes.iter().any(|p| tpl.starts_with(p)) {
+            return EntryKind::Windows;
+        }
+    }
+
+    let windows_exact_names = [
+        "calculator",
+        "notepad",
+        "paint",
+        "photos",
+        "snipping tool",
+        "clock",
+        "camera",
+        "settings",
+        "microsoft store",
+        "sound recorder",
+        "voice recorder",
+        "media player",
+        "windows media player",
+        "sticky notes",
+        "weather",
+        "clipchamp",
+        "feedback hub",
+        "get help",
+        "get started",
+        "tips",
+        "phone link",
+        "quick assist",
+        "click to do",
+        "copilot",
+        "file explorer",
+        "control panel",
+        "task manager",
+        "character map",
+        "remote desktop connection",
+        "microsoft edge",
+        "onedrive",
+        "windows backup",
+        "windows security",
+        "windows tools",
+    ];
+    if windows_exact_names.contains(&nl.as_str())
+        || fl == "accessories"
+        || fl == "accessibility"
+        || fl == "windows accessories"
+    {
+        return EntryKind::Windows;
     }
 
     EntryKind::App
@@ -519,7 +607,7 @@ pub fn windows_settings_entries() -> Vec<AppEntry> {
             subtitle: "Windows Settings".to_string(),
             launch: LaunchTarget::Uri((*uri).to_string()),
             source: EntrySource::System,
-            kind: EntryKind::SystemTool,
+            kind: EntryKind::Windows,
             icon_path: None,
             keywords: (*kw).to_string(),
         })
@@ -600,6 +688,18 @@ mod tests {
         );
         assert_eq!(
             classify_entry_kind("Gratitude games", "Chrome Apps", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe")),
+            EntryKind::App
+        );
+        assert_eq!(
+            classify_entry_kind("Calculator", "App", Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")),
+            EntryKind::Windows
+        );
+        assert_eq!(
+            classify_entry_kind("Notepad", "App", Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")),
+            EntryKind::Windows
+        );
+        assert_eq!(
+            classify_entry_kind("Notepad++", "All Programs", Some("C:\\Program Files\\Notepad++\\notepad++.exe")),
             EntryKind::App
         );
     }

@@ -20,6 +20,7 @@ fn arb_kind() -> impl Strategy<Value = EntryKind> {
         Just(EntryKind::App),
         Just(EntryKind::Game),
         Just(EntryKind::SystemTool),
+        Just(EntryKind::Windows),
     ]
 }
 

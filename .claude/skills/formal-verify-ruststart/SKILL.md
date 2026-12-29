@@ -24,4 +24,4 @@ python3 .claude/skills/formal-verify-ruststart/scripts/check-mutation.py
 ## Coverage Record
 
 - Files: `src/core/model.rs`, `src/core/search.rs`, `src/core/state.rs`
-- Sync status: verified for v0.4.4 EntryKind::Game dedicated Games tab alongside Apps & SystemTool, pure name-only score_match + score_match_with_keywords for Windows Settings, Start11 PopularData usage seeding, Most Used + A-Z sort, and descending score invariant
+- Sync status: verified for v0.4.5 4-tab EntryKind (Apps, Games, Tools, Windows inbox apps & Settings), pure name-only score_match + score_match_with_keywords, Start11 PopularData usage seeding, Most Used + A-Z sort, and descending score invariant

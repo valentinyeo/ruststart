@@ -6,6 +6,7 @@ pub enum ViewTab {
     Apps,
     Games,
     SystemTools,
+    Windows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +123,7 @@ pub fn rank_entries(
                 ViewTab::Apps => entry.kind == EntryKind::App,
                 ViewTab::Games => entry.kind == EntryKind::Game,
                 ViewTab::SystemTools => entry.kind == EntryKind::SystemTool,
+                ViewTab::Windows => entry.kind == EntryKind::Windows,
             };
             if !matches_tab {
                 continue;
@@ -220,6 +222,16 @@ mod tests {
                 icon_path: None,
                 keywords: String::new(),
             },
+            AppEntry {
+                id: "w".into(),
+                name: "Calculator".into(),
+                subtitle: "App".into(),
+                launch: LaunchTarget::AppModelId("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()),
+                source: EntrySource::AppsFolder,
+                kind: EntryKind::Windows,
+                icon_path: None,
+                keywords: String::new(),
+            },
         ];
         let st = LauncherState::default();
         let apps_only = rank_entries(&entries, "", &st, ViewTab::Apps, SortOrder::MostUsed);
@@ -233,6 +245,10 @@ mod tests {
         let sys_only = rank_entries(&entries, "", &st, ViewTab::SystemTools, SortOrder::MostUsed);
         assert_eq!(sys_only.len(), 1);
         assert_eq!(entries[sys_only[0].index].name, "Component Services");
+
+        let win_only = rank_entries(&entries, "", &st, ViewTab::Windows, SortOrder::MostUsed);
+        assert_eq!(win_only.len(), 1);
+        assert_eq!(entries[win_only[0].index].name, "Calculator");
     }
 
     #[test]

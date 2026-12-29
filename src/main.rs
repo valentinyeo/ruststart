@@ -211,7 +211,9 @@ mod win_app {
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_DWORD,
     };
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
-    use windows_sys::Win32::System::Threading::{CreateMutexW, CREATE_NO_WINDOW};
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexW, GetCurrentProcess, CREATE_NO_WINDOW,
+    };
     use windows_sys::Win32::UI::Controls::EM_SETMARGINS;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -808,7 +810,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                 if name.is_empty() || app_id.is_empty() || is_junk_shortcut(name) {
                     continue;
                 }
-                let kind = classify_entry_kind(name, "App", None);
+                let kind = classify_entry_kind(name, "App", Some(app_id));
                 entries.push(AppEntry {
                     id: format!("aumid:{}", app_id.to_ascii_lowercase()),
                     name: name.to_string(),
@@ -901,6 +903,21 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
         }
         entries.extend(windows_settings_entries());
         deduplicate_entries(entries)
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetProcessWorkingSetSize(
+            h_process: *mut c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+
+    fn trim_working_set() {
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
     }
 
     #[repr(C)]
@@ -1293,21 +1310,24 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
             self.ranked.len().div_ceil(GRID_COLS)
         }
 
-        fn tab_rects(&self) -> (RECT, RECT, RECT) {
+        fn tab_rects(&self) -> (RECT, RECT, RECT, RECT) {
             let top = self.header_top() + 2;
             let h = px(self.dpi, 26);
             let pad = self.pad();
-            let w1 = px(self.dpi, 62);
-            let w2 = px(self.dpi, 72);
-            let w3 = px(self.dpi, 104);
+            let w1 = px(self.dpi, 56);
+            let w2 = px(self.dpi, 64);
+            let w3 = px(self.dpi, 56);
+            let w4 = px(self.dpi, 78);
             let gap = px(self.dpi, 6);
             let x1 = pad;
             let x2 = x1 + w1 + gap;
             let x3 = x2 + w2 + gap;
+            let x4 = x3 + w3 + gap;
             (
                 make_rect(x1, top, x1 + w1, top + h),
                 make_rect(x2, top, x2 + w2, top + h),
                 make_rect(x3, top, x3 + w3, top + h),
+                make_rect(x4, top, x4 + w4, top + h),
             )
         }
 
@@ -1600,6 +1620,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
     unsafe fn hide_launcher_outer() {
         if let Some(hwnd) = with_app(|a| a.prepare_hide()).flatten() {
             ShowWindow(hwnd, SW_HIDE);
+            trim_working_set();
         }
     }
 
@@ -1722,14 +1743,15 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
 
         SetBkMode(hdc, TRANSPARENT as i32);
 
-        // Header row: Apps | Games | System tools tabs (Tab to switch) + right sort toggle
+        // Header row: Apps | Games | Tools | Windows tabs (Tab to switch) + right sort toggle
         let htop = app.header_top();
         let old_font = SelectObject(hdc, app.font_small);
-        let (rc_apps, rc_games, rc_sys) = app.tab_rects();
+        let (rc_apps, rc_games, rc_tools, rc_win) = app.tab_rects();
         for (tab_id, label, trc) in [
             (ViewTab::Apps, "Apps", rc_apps),
             (ViewTab::Games, "Games", rc_games),
-            (ViewTab::SystemTools, "System tools", rc_sys),
+            (ViewTab::SystemTools, "Tools", rc_tools),
+            (ViewTab::Windows, "Windows", rc_win),
         ] {
             let active = app.tab == tab_id;
             let hovered = app.hover_tab == Some(tab_id);
@@ -2282,7 +2304,8 @@ Start-Process "ms-settings:appsfeatures"
                     a.tab = match a.tab {
                         ViewTab::Apps => ViewTab::Games,
                         ViewTab::Games => ViewTab::SystemTools,
-                        ViewTab::SystemTools => ViewTab::Apps,
+                        ViewTab::SystemTools => ViewTab::Windows,
+                        ViewTab::Windows => ViewTab::Apps,
                     };
                     a.selected = 0;
                     a.scroll_row = 0;
@@ -2368,6 +2391,8 @@ Start-Process "ms-settings:appsfeatures"
                 .unwrap_or(false);
                 if need_paint {
                     InvalidateRect(hwnd, null(), 0);
+                } else {
+                    trim_working_set();
                 }
                 return 0;
             }
@@ -2405,13 +2430,15 @@ Start-Process "ms-settings:appsfeatures"
                 let pt = point_from_lparam(lp);
                 let dirty = with_app(|a| {
                     let ht = a.hit_tile(pt);
-                    let (rc_apps, rc_games, rc_sys) = a.tab_rects();
+                    let (rc_apps, rc_games, rc_tools, rc_win) = a.tab_rects();
                     let htab = if in_rect(pt, rc_apps) {
                         Some(ViewTab::Apps)
                     } else if in_rect(pt, rc_games) {
                         Some(ViewTab::Games)
-                    } else if in_rect(pt, rc_sys) {
+                    } else if in_rect(pt, rc_tools) {
                         Some(ViewTab::SystemTools)
+                    } else if in_rect(pt, rc_win) {
+                        Some(ViewTab::Windows)
                     } else {
                         None
                     };
@@ -2459,7 +2486,7 @@ Start-Process "ms-settings:appsfeatures"
                     Footer(FooterKind),
                 }
                 let outcome = with_app(|a| {
-                    let (rc_apps, rc_games, rc_sys) = a.tab_rects();
+                    let (rc_apps, rc_games, rc_tools, rc_win) = a.tab_rects();
                     if in_rect(pt, rc_apps) && a.tab != ViewTab::Apps {
                         a.tab = ViewTab::Apps;
                         a.selected = 0;
@@ -2474,8 +2501,15 @@ Start-Process "ms-settings:appsfeatures"
                         a.rebuild_ranked();
                         return ClickOutcome::Repaint;
                     }
-                    if in_rect(pt, rc_sys) && a.tab != ViewTab::SystemTools {
+                    if in_rect(pt, rc_tools) && a.tab != ViewTab::SystemTools {
                         a.tab = ViewTab::SystemTools;
+                        a.selected = 0;
+                        a.scroll_row = 0;
+                        a.rebuild_ranked();
+                        return ClickOutcome::Repaint;
+                    }
+                    if in_rect(pt, rc_win) && a.tab != ViewTab::Windows {
+                        a.tab = ViewTab::Windows;
                         a.selected = 0;
                         a.scroll_row = 0;
                         a.rebuild_ranked();
