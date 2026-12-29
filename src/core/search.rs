@@ -1,4 +1,4 @@
-use crate::core::model::AppEntry;
+use crate::core::model::{AppEntry, EntrySource};
 use crate::core::state::LauncherState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,70 +32,54 @@ fn word_initials(text: &str) -> String {
     out
 }
 
-fn fuzzy_subsequence_score(needle: &str, haystack: &str) -> Option<i32> {
-    let mut h_chars = haystack.chars().enumerate();
-    let mut prev_idx: Option<usize> = None;
-    let mut score = 800i32;
-
-    for nch in needle.chars() {
-        let mut matched = None;
-        for (idx, hch) in h_chars.by_ref() {
-            if hch == nch {
-                matched = Some(idx);
-                break;
-            }
-        }
-        let idx = matched?;
-        if let Some(p) = prev_idx {
-            if idx == p + 1 {
-                score += 90;
-            } else {
-                let gap = (idx - p - 1).min(20) as i32;
-                score -= gap * 12;
-            }
-        } else if idx == 0 {
-            score += 150;
-        }
-        prev_idx = Some(idx);
+fn score_single_token(token: &str, name_orig: &str, name_lower: &str) -> Option<i32> {
+    if name_lower == token {
+        return Some(10_000);
     }
-    Some(score.max(100))
+    if name_lower.starts_with(token) {
+        let len_pen = ((name_lower.len().saturating_sub(token.len())).min(60) as i32) * 8;
+        return Some(6_500 - len_pen);
+    }
+    for word in name_lower.split(|c: char| !c.is_alphanumeric()) {
+        if !word.is_empty() && word.starts_with(token) {
+            return Some(4_600);
+        }
+    }
+    let initials = word_initials(name_orig);
+    if token.len() >= 2 && !initials.is_empty() && initials.starts_with(token) {
+        return Some(3_900);
+    }
+    if let Some(pos) = name_lower.find(token) {
+        let pen = (pos.min(40) as i32) * 15;
+        return Some(2_800 - pen);
+    }
+    None
 }
 
-/// Score a case-insensitive query against an app's name and subtitle.
-pub fn score_match(query: &str, name: &str, subtitle: &str) -> Option<i32> {
+/// Strict app-name reduction filter: every whitespace-separated query token must match
+/// the app's name (exact, prefix, word prefix, acronym, or contiguous substring).
+/// Never matches subtitles or scattered unrelated characters.
+pub fn score_match(query: &str, name: &str, _subtitle: &str) -> Option<i32> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return Some(0);
     }
     let nl = name.trim().to_ascii_lowercase();
-    if nl == q {
-        return Some(10_000);
+    if nl.is_empty() {
+        return None;
     }
-    if nl.starts_with(&q) {
-        let len_pen = ((nl.len().saturating_sub(q.len())).min(60) as i32) * 8;
-        return Some(6_500 - len_pen);
+    if let Some(full) = score_single_token(&q, name, &nl) {
+        return Some(full);
     }
-    for word in nl.split(|c: char| !c.is_alphanumeric()) {
-        if !word.is_empty() && word.starts_with(&q) {
-            return Some(4_600);
-        }
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    if tokens.len() <= 1 {
+        return None;
     }
-    let initials = word_initials(name);
-    if !initials.is_empty() && initials.starts_with(&q) {
-        return Some(3_900);
+    let mut total = 0i32;
+    for tok in tokens {
+        total += score_single_token(tok, name, &nl)?;
     }
-    if let Some(pos) = nl.find(&q) {
-        let pen = (pos.min(40) as i32) * 15;
-        return Some(2_800 - pen);
-    }
-    if let Some(fz) = fuzzy_subsequence_score(&q, &nl) {
-        return Some(fz);
-    }
-    let sl = subtitle.trim().to_ascii_lowercase();
-    if sl.contains(&q) {
-        return Some(250);
-    }
-    None
+    Some(total / 2)
 }
 
 pub fn rank_entries(
@@ -108,6 +92,10 @@ pub fn rank_entries(
     let mut ranked = Vec::with_capacity(entries.len());
 
     for (index, entry) in entries.iter().enumerate() {
+        // Apps-only reduction: exclude system power actions from app grid and search.
+        if entry.source == EntrySource::System {
+            continue;
+        }
         let is_pinned = state.is_pinned(&entry.id);
         let base_score = if trimmed.is_empty() {
             match tab {
@@ -116,13 +104,7 @@ pub fn rank_entries(
                     let freq = state.frecency_bonus(&entry.id);
                     pin_boost + freq
                 }
-                ViewTab::AllApps => {
-                    if is_pinned {
-                        10
-                    } else {
-                        0
-                    }
-                }
+                ViewTab::AllApps => 0,
             }
         } else {
             let Some(m) = score_match(trimmed, &entry.name, &entry.subtitle) else {
@@ -162,7 +144,7 @@ pub fn rank_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::model::{EntrySource, LaunchTarget};
+    use crate::core::model::{EntrySource, LaunchTarget, SystemAction};
 
     fn entry(id: &str, name: &str) -> AppEntry {
         AppEntry {
@@ -175,14 +157,34 @@ mod tests {
     }
 
     #[test]
-    fn exact_beats_prefix_beats_acronym_beats_fuzzy() {
+    fn exact_beats_prefix_beats_acronym_beats_substring_and_rejects_noise() {
         let exact = score_match("chrome", "Chrome", "Browser").unwrap();
         let prefix = score_match("chrome", "Chrome Canary", "Browser").unwrap();
         let acronym = score_match("wt", "Windows Terminal", "System").unwrap();
-        let fuzzy = score_match("chrm", "Chrome", "Browser").unwrap();
+        let sub = score_match("dict", "RustDictate", "Rust Tools").unwrap();
         assert!(exact > prefix);
         assert!(prefix > acronym);
-        assert!(acronym > fuzzy);
+        assert!(acronym > sub);
+        assert!(score_match("chrm", "Chrome", "Browser").is_none());
+        assert!(score_match("browser", "Chrome", "Browser").is_none());
+    }
+
+    #[test]
+    fn search_excludes_system_power_entries() {
+        let entries = vec![
+            entry("a", "Sleep Timer App"),
+            AppEntry {
+                id: "sys:sleep".into(),
+                name: "Sleep".into(),
+                subtitle: "Power Action".into(),
+                launch: LaunchTarget::SystemAction(SystemAction::Sleep),
+                source: EntrySource::System,
+            },
+        ];
+        let st = LauncherState::default();
+        let out = rank_entries(&entries, "sleep", &st, ViewTab::Home);
+        assert_eq!(out.len(), 1);
+        assert_eq!(entries[out[0].index].id, "a");
     }
 
     #[test]

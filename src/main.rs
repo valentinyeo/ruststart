@@ -4,8 +4,7 @@ use std::env;
 use std::process::ExitCode;
 
 use ruststart::core::model::{
-    builtin_system_entries, deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource,
-    LaunchTarget,
+    deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource, LaunchTarget,
 };
 use ruststart::core::search::{rank_entries, score_match, ViewTab};
 use ruststart::core::state::{load_app_cache, LauncherState};
@@ -48,6 +47,9 @@ fn run_self_test() -> Result<String, String> {
     if s_acronym <= 0 || s_prefix <= s_acronym {
         return Err("search score ordering failed".to_string());
     }
+    if score_match("tools", "RustDictate", "Rust Tools").is_some() {
+        return Err("subtitle noise leaked into app-only reduction search".to_string());
+    }
     let mut st = LauncherState::default();
     st.toggle_pin("a:3");
     st.record_launch("a:1", 100);
@@ -63,12 +65,10 @@ fn run_self_test() -> Result<String, String> {
 
 fn run_cli_search(query: &str) -> ExitCode {
     let state = LauncherState::load_from_path(&LauncherState::default_state_path());
-    let mut entries = load_app_cache(&LauncherState::default_cache_path());
-    entries.extend(builtin_system_entries());
-    let dedup = deduplicate_entries(entries);
-    let ranked = rank_entries(&dedup, query, &state, ViewTab::Home);
+    let entries = deduplicate_entries(load_app_cache(&LauncherState::default_cache_path()));
+    let ranked = rank_entries(&entries, query, &state, ViewTab::Home);
     for r in ranked.iter().take(10) {
-        let e = &dedup[r.index];
+        let e = &entries[r.index];
         println!("{} | {} | score={}", e.name, e.subtitle, r.score);
     }
     ExitCode::SUCCESS
@@ -160,8 +160,7 @@ mod win_app {
 
     use crate::VERSION;
     use ruststart::core::model::{
-        builtin_system_entries, deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource,
-        LaunchTarget, SystemAction,
+        deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource, LaunchTarget, SystemAction,
     };
     use ruststart::core::search::{rank_entries, RankedEntry, ViewTab};
     use ruststart::core::state::{load_app_cache, save_app_cache, LauncherState};
@@ -175,11 +174,12 @@ mod win_app {
     };
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-        RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-        DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC,
-        HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+        InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkColor, SetBkMode,
+        SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+        DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+        DT_VCENTER, DT_WORDBREAK, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     use windows_sys::Win32::System::Power::SetSuspendState;
@@ -193,12 +193,12 @@ mod win_app {
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
-        MOD_NOREPEAT, MOD_SHIFT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_NEXT, VK_PRIOR,
-        VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+        MOD_NOREPEAT, MOD_SHIFT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_NEXT, VK_PRIOR,
+        VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::Shell::{
         SHGetFileInfoW, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-        NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON,
+        NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -218,6 +218,7 @@ mod win_app {
 
     const EC_LEFTMARGIN: u32 = 1;
     const EC_RIGHTMARGIN: u32 = 2;
+    const EM_SETCUEBANNER: u32 = 0x1501;
     const DWMWCP_ROUND: u32 = 2;
 
     const TRAY_ID: u32 = 1;
@@ -239,16 +240,22 @@ mod win_app {
     const IDM_ROW_PIN: usize = 2002;
     const IDM_ROW_LOCATION: usize = 2003;
 
+    const IDM_PWR_LOCK: usize = 3001;
+    const IDM_PWR_SLEEP: usize = 3002;
+    const IDM_PWR_RESTART: usize = 3003;
+    const IDM_PWR_SHUTDOWN: usize = 3004;
+
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE: &str = "RustStart";
 
-    const WIN_W_96: i32 = 540;
-    const WIN_H_96: i32 = 584;
-    const PAD_96: i32 = 14;
+    const WIN_W_96: i32 = 620;
+    const WIN_H_96: i32 = 548;
+    const PAD_96: i32 = 24;
     const SEARCH_H_96: i32 = 38;
-    const TABS_H_96: i32 = 28;
-    const ROW_H_96: i32 = 42;
-    const FOOTER_H_96: i32 = 42;
+    const HDR_H_96: i32 = 30;
+    const FOOTER_H_96: i32 = 54;
+    const GRID_COLS: usize = 6;
+    const TILE_H_96: i32 = 88;
 
     fn px(dpi: i32, v: i32) -> i32 {
         (v * dpi + 48) / 96
@@ -353,47 +360,61 @@ mod win_app {
     #[derive(Clone, Copy)]
     struct Palette {
         bg: u32,
-        surface: u32,
+        footer_bg: u32,
+        pill_bg: u32,
+        search_bg: u32,
         border: u32,
-        input_bg: u32,
-        row_hover: u32,
-        row_sel: u32,
+        tile_hover: u32,
+        tile_sel: u32,
         text: u32,
         muted: u32,
         accent: u32,
-        pin_badge: u32,
     }
 
+    // Matches Windows 11 / Start11 neutral dark charcoal palette (BGR format)
     const DARK_PAL: Palette = Palette {
-        bg: 0x0022_1C1A,
-        surface: 0x002B_2422,
-        border: 0x0046_3C39,
-        input_bg: 0x0033_2B29,
-        row_hover: 0x0036_2E2B,
-        row_sel: 0x0052_3926,
-        text: 0x00F5_EEF0,
-        muted: 0x00A8_9C9A,
+        bg: 0x001F_1F1F,
+        footer_bg: 0x0017_1717,
+        pill_bg: 0x002B_2B2B,
+        search_bg: 0x000D_0D0D,
+        border: 0x0033_3333,
+        tile_hover: 0x002C_2C2C,
+        tile_sel: 0x0038_3838,
+        text: 0x00F3_F3F3,
+        muted: 0x009E_9E9E,
         accent: 0x00F8_BD38,
-        pin_badge: 0x00BF_D42D,
     };
 
     const LIGHT_PAL: Palette = Palette {
-        bg: 0x00F9_F7F6,
-        surface: 0x00FF_FFFF,
-        border: 0x00DC_D8D5,
-        input_bg: 0x00FF_FFFF,
-        row_hover: 0x00F1_ECE9,
-        row_sel: 0x00FC_EAD9,
-        text: 0x0022_1B18,
-        muted: 0x0075_6B66,
+        bg: 0x00F3_F3F3,
+        footer_bg: 0x00EA_EAEA,
+        pill_bg: 0x00E4_E4E4,
+        search_bg: 0x00FF_FFFF,
+        border: 0x00D6_D6D6,
+        tile_hover: 0x00E6_E6E6,
+        tile_sel: 0x00DC_E8F8,
+        text: 0x001A_1A1A,
+        muted: 0x0066_6666,
         accent: 0x00C6_680A,
-        pin_badge: 0x008A_7A0F,
     };
+
+    #[derive(Clone, Copy)]
+    enum FooterKind {
+        Files,
+        Downloads,
+        Settings,
+        Power,
+    }
 
     struct FooterBtn {
         label: &'static str,
-        action: SystemAction,
+        kind: FooterKind,
         rc: RECT,
+    }
+
+    struct PendingIndex {
+        entries: Vec<AppEntry>,
+        icons: Vec<(String, usize)>,
     }
 
     struct AppRuntime {
@@ -406,9 +427,10 @@ mod win_app {
         light: bool,
         br_input: HBRUSH,
         font_search: HFONT,
-        font_title: HFONT,
-        font_sub: HFONT,
+        font_hdr: HFONT,
+        font_tile: HFONT,
         font_small: HFONT,
+        user_display: String,
         visible: bool,
         suppress_blur: bool,
         tab: ViewTab,
@@ -416,14 +438,15 @@ mod win_app {
         entries: Vec<AppEntry>,
         ranked: Vec<RankedEntry>,
         selected: usize,
-        scroll: usize,
-        hover_row: Option<usize>,
+        scroll_row: usize,
+        hover_tile: Option<usize>,
+        hover_all_btn: bool,
         hover_footer: Option<usize>,
         state: LauncherState,
         state_path: PathBuf,
         cache_path: PathBuf,
         icon_cache: HashMap<String, HICON>,
-        pending_entries: Arc<Mutex<Option<Vec<AppEntry>>>>,
+        pending: Arc<Mutex<Option<PendingIndex>>>,
     }
 
     thread_local! {
@@ -534,7 +557,7 @@ mod win_app {
     }
 
     fn scan_fast_local_entries() -> Vec<AppEntry> {
-        let mut entries = builtin_system_entries();
+        let mut entries = Vec::new();
         if let Ok(local_app) = env::var("LOCALAPPDATA") {
             let rust_tools = PathBuf::from(&local_app).join("Programs").join("rust-tools");
             scan_shortcuts_dir(&rust_tools, "Rust Tools", EntrySource::RustTools, &mut entries);
@@ -563,9 +586,31 @@ mod win_app {
         deduplicate_entries(entries)
     }
 
+    fn extract_icon_for_entry(entry: &AppEntry) -> usize {
+        let LaunchTarget::Shortcut(ref path) = entry.launch else {
+            return 0;
+        };
+        let wide = to_wide(path);
+        unsafe {
+            let mut sfi: SHFILEINFOW = std::mem::zeroed();
+            let ok = SHGetFileInfoW(
+                wide.as_ptr(),
+                0,
+                &mut sfi,
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            );
+            if ok != 0 && !sfi.hIcon.is_null() {
+                sfi.hIcon as usize
+            } else {
+                0
+            }
+        }
+    }
+
     fn spawn_full_index_refresh(
         hwnd: HWND,
-        pending: Arc<Mutex<Option<Vec<AppEntry>>>>,
+        pending: Arc<Mutex<Option<PendingIndex>>>,
         cache_path: PathBuf,
     ) {
         let hwnd_addr = hwnd as usize;
@@ -574,8 +619,29 @@ mod win_app {
             entries.extend(scan_start_apps_powershell());
             let dedup = deduplicate_entries(entries);
             let _ = save_app_cache(&cache_path, &dedup);
+
+            // Extract all 32x32 app icons off the UI thread so WM_PAINT never touches disk.
+            let mut icons = Vec::with_capacity(dedup.len());
+            for e in &dedup {
+                let h = extract_icon_for_entry(e);
+                if h != 0 {
+                    icons.push((e.id.clone(), h));
+                }
+            }
+
             if let Ok(mut guard) = pending.lock() {
-                *guard = Some(dedup);
+                if let Some(old) = guard.replace(PendingIndex {
+                    entries: dedup,
+                    icons,
+                }) {
+                    for (_, h) in old.icons {
+                        if h != 0 {
+                            unsafe {
+                                DestroyIcon(h as HICON);
+                            }
+                        }
+                    }
+                }
             }
             unsafe {
                 PostMessageW(hwnd_addr as HWND, WM_APPS_READY, 0, 0);
@@ -605,6 +671,21 @@ mod win_app {
         }
     }
 
+    fn monogram_color(name: &str) -> u32 {
+        let palette: [u32; 6] = [
+            0x00E6_9A38, // sky blue (BGR)
+            0x00D8_8263, // indigo
+            0x00A6_B82D, // teal
+            0x0052_8AE8, // amber
+            0x007A_67D9, // coral
+            0x00A8_74B8, // plum
+        ];
+        let hash = name
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        palette[hash % palette.len()]
+    }
+
     impl AppRuntime {
         fn pal(&self) -> Palette {
             if self.light {
@@ -620,7 +701,7 @@ mod win_app {
                 if !self.br_input.is_null() {
                     DeleteObject(self.br_input);
                 }
-                self.br_input = CreateSolidBrush(self.pal().input_bg);
+                self.br_input = CreateSolidBrush(self.pal().search_bg);
                 let dark_val: i32 = if self.light { 0 } else { 1 };
                 DwmSetWindowAttribute(
                     self.hwnd,
@@ -646,68 +727,107 @@ mod win_app {
             px(self.dpi, WIN_H_96)
         }
 
-        fn list_top(&self) -> i32 {
-            px(self.dpi, PAD_96 + SEARCH_H_96 + 8 + TABS_H_96 + 6)
+        fn pad(&self) -> i32 {
+            px(self.dpi, PAD_96)
         }
 
-        fn list_bottom(&self) -> i32 {
+        fn header_top(&self) -> i32 {
+            px(self.dpi, PAD_96 + SEARCH_H_96 + 18)
+        }
+
+        fn grid_top(&self) -> i32 {
+            self.header_top() + px(self.dpi, HDR_H_96 + 8)
+        }
+
+        fn grid_bottom(&self) -> i32 {
             self.win_h() - px(self.dpi, FOOTER_H_96 + 10)
         }
 
-        fn row_h(&self) -> i32 {
-            px(self.dpi, ROW_H_96)
+        fn tile_h(&self) -> i32 {
+            px(self.dpi, TILE_H_96)
+        }
+
+        fn tile_w(&self) -> i32 {
+            (self.win_w() - self.pad() * 2) / GRID_COLS as i32
         }
 
         fn visible_rows(&self) -> usize {
-            ((self.list_bottom() - self.list_top()) / self.row_h().max(1)).max(1) as usize
+            ((self.grid_bottom() - self.grid_top()) / self.tile_h().max(1)).max(1) as usize
         }
 
-        fn tab_rects(&self) -> (RECT, RECT) {
-            let top = px(self.dpi, PAD_96 + SEARCH_H_96 + 8);
-            let h = px(self.dpi, TABS_H_96);
-            let pad = px(self.dpi, PAD_96);
-            let w1 = px(self.dpi, 78);
-            let w2 = px(self.dpi, 88);
-            (
-                make_rect(pad, top, pad + w1, top + h),
-                make_rect(pad + w1 + px(self.dpi, 6), top, pad + w1 + px(self.dpi, 6) + w2, top + h),
-            )
+        fn total_rows(&self) -> usize {
+            self.ranked.len().div_ceil(GRID_COLS)
+        }
+
+        fn all_apps_btn_rect(&self) -> RECT {
+            let top = self.header_top();
+            let h = px(self.dpi, 26);
+            let w = px(self.dpi, 84);
+            let right = self.win_w() - self.pad();
+            make_rect(right - w, top + 2, right, top + 2 + h)
         }
 
         fn footer_buttons(&self) -> Vec<FooterBtn> {
-            let items: [(&'static str, SystemAction); 6] = [
-                ("Settings", SystemAction::Settings),
-                ("Files", SystemAction::Explorer),
-                ("Lock", SystemAction::Lock),
-                ("Sleep", SystemAction::Sleep),
-                ("Restart", SystemAction::Restart),
-                ("Shut Down", SystemAction::Shutdown),
+            let items: [(&'static str, FooterKind, i32); 4] = [
+                ("Files", FooterKind::Files, 54),
+                ("Downloads", FooterKind::Downloads, 82),
+                ("Settings", FooterKind::Settings, 68),
+                ("Power", FooterKind::Power, 58),
             ];
-            let pad = px(self.dpi, PAD_96);
             let gap = px(self.dpi, 6);
-            let top = self.win_h() - px(self.dpi, FOOTER_H_96 + 2);
-            let bot = self.win_h() - px(self.dpi, 10);
-            let total_w = self.win_w() - pad * 2 - gap * (items.len() as i32 - 1);
-            let btn_w = total_w / items.len() as i32;
-            items
-                .into_iter()
-                .enumerate()
-                .map(|(i, (label, action))| {
-                    let x = pad + (i as i32) * (btn_w + gap);
-                    FooterBtn {
-                        label,
-                        action,
-                        rc: make_rect(x, top, x + btn_w, bot),
-                    }
-                })
-                .collect()
+            let ftop = self.win_h() - px(self.dpi, FOOTER_H_96);
+            let top = ftop + px(self.dpi, 12);
+            let bot = ftop + px(self.dpi, 42);
+            let mut cursor_x = self.win_w() - self.pad();
+            let mut out = Vec::with_capacity(items.len());
+            for (label, kind, w96) in items.into_iter().rev() {
+                let w = px(self.dpi, w96);
+                out.push(FooterBtn {
+                    label,
+                    kind,
+                    rc: make_rect(cursor_x - w, top, cursor_x, bot),
+                });
+                cursor_x -= w + gap;
+            }
+            out.reverse();
+            out
+        }
+
+        fn tile_rect(&self, visual_row: usize, col: usize) -> RECT {
+            let tw = self.tile_w();
+            let th = self.tile_h();
+            let x = self.pad() + (col as i32) * tw;
+            let y = self.grid_top() + (visual_row as i32) * th;
+            make_rect(x + 3, y + 3, x + tw - 3, y + th - 3)
+        }
+
+        fn hit_tile(&self, pt: POINT) -> Option<usize> {
+            let pad = self.pad();
+            if pt.x < pad || pt.x >= self.win_w() - pad {
+                return None;
+            }
+            let top = self.grid_top();
+            if pt.y < top || pt.y >= self.grid_bottom() {
+                return None;
+            }
+            let col = ((pt.x - pad) / self.tile_w().max(1)) as usize;
+            if col >= GRID_COLS {
+                return None;
+            }
+            let vrow = ((pt.y - top) / self.tile_h().max(1)) as usize;
+            let idx = (self.scroll_row + vrow) * GRID_COLS + col;
+            if idx < self.ranked.len() {
+                Some(idx)
+            } else {
+                None
+            }
         }
 
         fn rebuild_ranked(&mut self) {
             self.ranked = rank_entries(&self.entries, &self.query, &self.state, self.tab);
             if self.ranked.is_empty() {
                 self.selected = 0;
-                self.scroll = 0;
+                self.scroll_row = 0;
             } else {
                 self.selected = self.selected.min(self.ranked.len() - 1);
                 self.ensure_selected_visible();
@@ -715,45 +835,46 @@ mod win_app {
         }
 
         fn ensure_selected_visible(&mut self) {
+            let sel_row = self.selected / GRID_COLS;
             let vis = self.visible_rows();
-            if self.selected < self.scroll {
-                self.scroll = self.selected;
-            } else if self.selected >= self.scroll + vis {
-                self.scroll = self.selected + 1 - vis;
+            if sel_row < self.scroll_row {
+                self.scroll_row = sel_row;
+            } else if sel_row >= self.scroll_row + vis {
+                self.scroll_row = sel_row + 1 - vis;
             }
-            let max_scroll = self.ranked.len().saturating_sub(vis);
-            self.scroll = self.scroll.min(max_scroll);
+            let max_scroll = self.total_rows().saturating_sub(vis);
+            self.scroll_row = self.scroll_row.min(max_scroll);
         }
 
-        fn get_entry_icon(&mut self, entry: &AppEntry) -> HICON {
-            if let Some(&h) = self.icon_cache.get(&entry.id) {
-                return h;
+        fn sync_query_from_edit(&mut self) {
+            let mut buf = [0u16; 256];
+            let len = unsafe {
+                GetWindowTextW(self.edit_hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize
+            };
+            let next = String::from_utf16_lossy(&buf[..len]);
+            if next != self.query {
+                self.query = next;
+                self.selected = 0;
+                self.scroll_row = 0;
+                self.hover_tile = None;
+                self.rebuild_ranked();
+                self.repaint_now();
             }
-            let mut hicon: HICON = null_mut();
-            if let LaunchTarget::Shortcut(ref path) = entry.launch {
-                let wide = to_wide(path);
-                unsafe {
-                    let mut sfi: SHFILEINFOW = std::mem::zeroed();
-                    let ok = SHGetFileInfoW(
-                        wide.as_ptr(),
-                        0,
-                        &mut sfi,
-                        size_of::<SHFILEINFOW>() as u32,
-                        SHGFI_ICON | SHGFI_SMALLICON,
-                    );
-                    if ok != 0 && !sfi.hIcon.is_null() {
-                        hicon = sfi.hIcon;
-                    }
-                }
-            }
-            self.icon_cache.insert(entry.id.clone(), hicon);
-            hicon
         }
 
         fn invalidate(&self) {
             if !self.hwnd.is_null() {
                 unsafe {
                     InvalidateRect(self.hwnd, null(), 0);
+                }
+            }
+        }
+
+        fn repaint_now(&self) {
+            if !self.hwnd.is_null() {
+                unsafe {
+                    InvalidateRect(self.hwnd, null(), 0);
+                    UpdateWindow(self.hwnd);
                 }
             }
         }
@@ -786,8 +907,9 @@ mod win_app {
             self.update_theme_resources();
             self.query.clear();
             self.selected = 0;
-            self.scroll = 0;
-            self.hover_row = None;
+            self.scroll_row = 0;
+            self.hover_tile = None;
+            self.hover_all_btn = false;
             self.hover_footer = None;
             self.rebuild_ranked();
             unsafe {
@@ -799,7 +921,7 @@ mod win_app {
                 SetFocus(self.edit_hwnd);
             }
             self.visible = true;
-            self.invalidate();
+            self.repaint_now();
         }
 
         fn hide_launcher(&mut self) {
@@ -843,25 +965,7 @@ mod win_app {
             self.state.toggle_pin(&id);
             let _ = self.state.save_atomic(&self.state_path);
             self.rebuild_ranked();
-            self.invalidate();
-        }
-
-        fn hit_row(&self, pt: POINT) -> Option<usize> {
-            let pad = px(self.dpi, PAD_96);
-            if pt.x < pad || pt.x > self.win_w() - pad {
-                return None;
-            }
-            let top = self.list_top();
-            if pt.y < top || pt.y >= self.list_bottom() {
-                return None;
-            }
-            let row = ((pt.y - top) / self.row_h().max(1)) as usize;
-            let idx = self.scroll + row;
-            if idx < self.ranked.len() {
-                Some(idx)
-            } else {
-                None
-            }
+            self.repaint_now();
         }
 
         fn add_tray(&mut self) {
@@ -982,162 +1086,275 @@ mod win_app {
         }
     }
 
-    unsafe fn draw_launcher(app: &mut AppRuntime, hdc: HDC, rc: RECT) {
+    unsafe fn show_power_menu(hwnd: HWND) {
+        with_app(|a| a.suppress_blur = true);
+        let menu = CreatePopupMenu();
+        if !menu.is_null() {
+            let l1 = to_wide("Lock");
+            let l2 = to_wide("Sleep");
+            let l3 = to_wide("Restart");
+            let l4 = to_wide("Shut Down");
+            AppendMenuW(menu, MF_STRING, IDM_PWR_LOCK, l1.as_ptr());
+            AppendMenuW(menu, MF_STRING, IDM_PWR_SLEEP, l2.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, IDM_PWR_RESTART, l3.as_ptr());
+            AppendMenuW(menu, MF_STRING, IDM_PWR_SHUTDOWN, l4.as_ptr());
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | 0x0100, pt.x, pt.y, 0, hwnd, null()) as usize;
+            DestroyMenu(menu);
+            let act = match cmd {
+                IDM_PWR_LOCK => Some(SystemAction::Lock),
+                IDM_PWR_SLEEP => Some(SystemAction::Sleep),
+                IDM_PWR_RESTART => Some(SystemAction::Restart),
+                IDM_PWR_SHUTDOWN => Some(SystemAction::Shutdown),
+                _ => None,
+            };
+            if let Some(a) = act {
+                with_app(|app| app.hide_launcher());
+                execute_system_action(hwnd, a);
+            }
+        }
+        with_app(|a| a.suppress_blur = false);
+    }
+
+    unsafe fn draw_launcher(app: &AppRuntime, hdc: HDC, rc: RECT) {
         let pal = app.pal();
         let bg_br = CreateSolidBrush(pal.bg);
         FillRect(hdc, &rc, bg_br);
         DeleteObject(bg_br);
 
-        // Outer border
+        // Bottom footer band (Start11 style)
+        let footer_top = rc.bottom - px(app.dpi, FOOTER_H_96);
+        let footer_rc = make_rect(0, footer_top, rc.right, rc.bottom);
+        let fbr = CreateSolidBrush(pal.footer_bg);
+        FillRect(hdc, &footer_rc, fbr);
+        DeleteObject(fbr);
+
         let border_pen = CreatePen(PS_SOLID, 1, pal.border);
         let old_pen = SelectObject(hdc, border_pen);
-        let surface_br = CreateSolidBrush(pal.input_bg);
-        let old_br = SelectObject(hdc, surface_br);
+        MoveToEx(hdc, 0, footer_top, null_mut());
+        LineTo(hdc, rc.right, footer_top);
 
-        // Search box frame
-        let pad = px(app.dpi, PAD_96);
+        // Dark pill search bar at top
+        let pad = app.pad();
         let sh = px(app.dpi, SEARCH_H_96);
-        let radius = px(app.dpi, 8);
-        RoundRect(hdc, pad, pad, rc.right - pad, pad + sh, radius, radius);
-
+        let pill_r = sh;
+        let sbr = CreateSolidBrush(pal.search_bg);
+        let old_br = SelectObject(hdc, sbr);
+        RoundRect(hdc, pad, pad, rc.right - pad, pad + sh, pill_r, pill_r);
         SelectObject(hdc, old_br);
-        DeleteObject(surface_br);
+        DeleteObject(sbr);
+
+        // Crisp magnifying glass icon inside search pill
+        let glass_pen = CreatePen(PS_SOLID, px(app.dpi, 1).max(1), pal.muted);
+        let prev_gp = SelectObject(hdc, glass_pen);
+        let hollow_br = CreateSolidBrush(pal.search_bg);
+        let prev_hb = SelectObject(hdc, hollow_br);
+        let gx = pad + px(app.dpi, 14);
+        let gy = pad + (sh - px(app.dpi, 13)) / 2;
+        let gr = px(app.dpi, 10);
+        Ellipse(hdc, gx, gy, gx + gr, gy + gr);
+        MoveToEx(hdc, gx + gr - 2, gy + gr - 2, null_mut());
+        LineTo(hdc, gx + gr + px(app.dpi, 4), gy + gr + px(app.dpi, 4));
+        SelectObject(hdc, prev_hb);
+        SelectObject(hdc, prev_gp);
+        DeleteObject(hollow_br);
+        DeleteObject(glass_pen);
 
         SetBkMode(hdc, TRANSPARENT as i32);
 
-        // Tabs row
-        let (rc_home, rc_all) = app.tab_rects();
-        let old_font = SelectObject(hdc, app.font_small);
-        for (tab_id, label, trc) in [
-            (ViewTab::Home, "Home", rc_home),
-            (ViewTab::AllApps, "All Apps", rc_all),
-        ] {
-            let active = app.tab == tab_id && app.query.trim().is_empty();
-            let fill = if active { pal.row_sel } else { pal.surface };
-            let b = CreateSolidBrush(fill);
-            let prev_b = SelectObject(hdc, b);
-            RoundRect(hdc, trc.left, trc.top, trc.right, trc.bottom, px(app.dpi, 6), px(app.dpi, 6));
-            SelectObject(hdc, prev_b);
-            DeleteObject(b);
-            SetTextColor(hdc, if active { pal.accent } else { pal.muted });
-            let mut txt = to_wide(label);
-            let mut r = trc;
-            DrawTextW(hdc, txt.as_mut_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | 1);
+        // Header row ("Pinned" / "All apps" / "Matching apps") + pill button
+        let htop = app.header_top();
+        let old_font = SelectObject(hdc, app.font_hdr);
+        SetTextColor(hdc, pal.text);
+        let hdr_text = if !app.query.trim().is_empty() {
+            format!("Apps ({})", app.ranked.len())
+        } else if app.tab == ViewTab::AllApps {
+            format!("All apps ({})", app.ranked.len())
+        } else if app.state.pinned.is_empty() {
+            "Apps".to_string()
+        } else {
+            "Pinned".to_string()
+        };
+        let mut hdr_w = to_wide(&hdr_text);
+        let mut hdr_rc = make_rect(pad, htop, rc.right - pad - px(app.dpi, 100), htop + px(app.dpi, HDR_H_96));
+        DrawTextW(hdc, hdr_w.as_mut_ptr(), -1, &mut hdr_rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+
+        if app.query.trim().is_empty() {
+            let brc = app.all_apps_btn_rect();
+            let fill = if app.hover_all_btn { pal.tile_sel } else { pal.pill_bg };
+            let bbr = CreateSolidBrush(fill);
+            let pb = SelectObject(hdc, bbr);
+            RoundRect(hdc, brc.left, brc.top, brc.right, brc.bottom, px(app.dpi, 6), px(app.dpi, 6));
+            SelectObject(hdc, pb);
+            DeleteObject(bbr);
+            SelectObject(hdc, app.font_small);
+            SetTextColor(hdc, pal.text);
+            let lbl = if app.tab == ViewTab::AllApps { "< Back" } else { "All apps >" };
+            let mut lw = to_wide(lbl);
+            let mut lr = brc;
+            DrawTextW(hdc, lw.as_mut_ptr(), -1, &mut lr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        } else {
+            SelectObject(hdc, app.font_small);
+            SetTextColor(hdc, pal.muted);
+            let mut hint_w = to_wide("Enter to open · Esc to close");
+            let mut hrc = make_rect(pad + px(app.dpi, 120), htop, rc.right - pad, htop + px(app.dpi, HDR_H_96));
+            DrawTextW(hdc, hint_w.as_mut_ptr(), -1, &mut hrc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         }
 
-        // Right-aligned status count
-        let count_str = format!("{} apps · Ctrl+P pin · F5 refresh", app.ranked.len());
-        let mut count_w = to_wide(&count_str);
-        let mut rc_cnt = make_rect(rc_all.right + px(app.dpi, 8), rc_home.top, rc.right - pad, rc_home.bottom);
-        SetTextColor(hdc, pal.muted);
-        DrawTextW(
-            hdc,
-            count_w.as_mut_ptr(),
-            -1,
-            &mut rc_cnt,
-            DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
-
-        // App rows
-        let list_top = app.list_top();
-        let row_h = app.row_h();
-        let vis = app.visible_rows();
-        let icon_sz = px(app.dpi, 20);
+        // 6-column Start11 icon tile grid (zero disk I/O during paint!)
+        let vis_rows = app.visible_rows();
+        let icon_sz = px(app.dpi, 32);
 
         if app.ranked.is_empty() {
-            SelectObject(hdc, app.font_title);
+            SelectObject(hdc, app.font_hdr);
             SetTextColor(hdc, pal.muted);
-            let mut empty_w = to_wide("No matching apps. Press F5 to refresh index.");
-            let mut r = make_rect(pad + px(app.dpi, 8), list_top + px(app.dpi, 12), rc.right - pad, list_top + px(app.dpi, 48));
-            DrawTextW(hdc, empty_w.as_mut_ptr(), -1, &mut r, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX);
+            let mut empty_w = to_wide("No matching apps");
+            let mut er = make_rect(pad, app.grid_top() + px(app.dpi, 24), rc.right - pad, app.grid_top() + px(app.dpi, 64));
+            DrawTextW(hdc, empty_w.as_mut_ptr(), -1, &mut er, DT_SINGLELINE | DT_CENTER | DT_NOPREFIX);
         } else {
-            let end = (app.scroll + vis).min(app.ranked.len());
-            for row_i in app.scroll..end {
-                let visual_i = (row_i - app.scroll) as i32;
-                let y = list_top + visual_i * row_h;
-                let row_rc = make_rect(pad, y + 2, rc.right - pad, y + row_h - 2);
-                let is_sel = row_i == app.selected;
-                let is_hov = app.hover_row == Some(row_i);
+            let start_idx = app.scroll_row * GRID_COLS;
+            let end_idx = ((app.scroll_row + vis_rows) * GRID_COLS).min(app.ranked.len());
+            for idx in start_idx..end_idx {
+                let row_rel = (idx / GRID_COLS) - app.scroll_row;
+                let col = idx % GRID_COLS;
+                let trc = app.tile_rect(row_rel, col);
+                let is_sel = idx == app.selected;
+                let is_hov = app.hover_tile == Some(idx);
 
                 if is_sel || is_hov {
-                    let fill = if is_sel { pal.row_sel } else { pal.row_hover };
+                    let fill = if is_sel { pal.tile_sel } else { pal.tile_hover };
                     let br = CreateSolidBrush(fill);
                     let p = CreatePen(PS_SOLID, 1, if is_sel { pal.accent } else { fill });
                     let pb = SelectObject(hdc, br);
                     let pp = SelectObject(hdc, p);
-                    RoundRect(hdc, row_rc.left, row_rc.top, row_rc.right, row_rc.bottom, px(app.dpi, 7), px(app.dpi, 7));
+                    RoundRect(hdc, trc.left, trc.top, trc.right, trc.bottom, px(app.dpi, 8), px(app.dpi, 8));
                     SelectObject(hdc, pb);
                     SelectObject(hdc, pp);
                     DeleteObject(br);
                     DeleteObject(p);
                 }
 
-                let ranked_item = app.ranked[row_i].clone();
-                let entry = app.entries[ranked_item.index].clone();
-                let icon = app.get_entry_icon(&entry);
-                let ix = row_rc.left + px(app.dpi, 10);
-                let iy = row_rc.top + (row_rc.bottom - row_rc.top - icon_sz) / 2;
+                let ranked_item = &app.ranked[idx];
+                let entry = &app.entries[ranked_item.index];
+                let icon = app.icon_cache.get(&entry.id).copied().unwrap_or(null_mut());
+                let ix = trc.left + (trc.right - trc.left - icon_sz) / 2;
+                let iy = trc.top + px(app.dpi, 10);
+
                 if !icon.is_null() {
                     DrawIconEx(hdc, ix, iy, icon, icon_sz, icon_sz, 0, null_mut(), DI_NORMAL);
                 } else {
-                    let dot_br = CreateSolidBrush(pal.accent);
-                    let pb = SelectObject(hdc, dot_br);
-                    RoundRect(
+                    // Crisp monogram squircle for UWP/PWA apps without .lnk icon
+                    let mcol = monogram_color(&entry.name);
+                    let mbr = CreateSolidBrush(mcol);
+                    let mp = CreatePen(PS_SOLID, 1, mcol);
+                    let pb = SelectObject(hdc, mbr);
+                    let pp = SelectObject(hdc, mp);
+                    RoundRect(hdc, ix, iy, ix + icon_sz, iy + icon_sz, px(app.dpi, 8), px(app.dpi, 8));
+                    SelectObject(hdc, pb);
+                    SelectObject(hdc, pp);
+                    DeleteObject(mbr);
+                    DeleteObject(mp);
+
+                    let first_ch: String = entry
+                        .name
+                        .chars()
+                        .find(|c| c.is_alphanumeric())
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_else(|| "A".to_string());
+                    SelectObject(hdc, app.font_hdr);
+                    SetTextColor(hdc, 0x00FF_FFFF);
+                    let mut ch_w = to_wide(&first_ch);
+                    let mut ch_rc = make_rect(ix, iy, ix + icon_sz, iy + icon_sz);
+                    DrawTextW(hdc, ch_w.as_mut_ptr(), -1, &mut ch_rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+                }
+
+                // Subtle pin indicator dot in top-right of pinned tiles
+                if ranked_item.is_pinned {
+                    let dot_r = px(app.dpi, 5);
+                    let pbr = CreateSolidBrush(pal.accent);
+                    let ppen = CreatePen(PS_SOLID, 1, pal.accent);
+                    let pb = SelectObject(hdc, pbr);
+                    let pp = SelectObject(hdc, ppen);
+                    Ellipse(
                         hdc,
-                        ix + 2,
-                        iy + 2,
-                        ix + icon_sz - 2,
-                        iy + icon_sz - 2,
-                        px(app.dpi, 5),
-                        px(app.dpi, 5),
+                        trc.right - px(app.dpi, 10),
+                        trc.top + px(app.dpi, 6),
+                        trc.right - px(app.dpi, 10) + dot_r,
+                        trc.top + px(app.dpi, 6) + dot_r,
                     );
                     SelectObject(hdc, pb);
-                    DeleteObject(dot_br);
+                    SelectObject(hdc, pp);
+                    DeleteObject(pbr);
+                    DeleteObject(ppen);
                 }
 
-                let text_left = ix + icon_sz + px(app.dpi, 10);
-                let right_pad = if ranked_item.is_pinned {
-                    px(app.dpi, 54)
-                } else {
-                    px(app.dpi, 12)
-                };
-
-                SelectObject(hdc, app.font_title);
+                // 2-line centered label underneath icon
+                SelectObject(hdc, app.font_tile);
                 SetTextColor(hdc, pal.text);
                 let mut name_w = to_wide(&entry.name);
-                let mut r_name = make_rect(text_left, row_rc.top + px(app.dpi, 3), row_rc.right - right_pad, row_rc.top + px(app.dpi, 22));
-                DrawTextW(hdc, name_w.as_mut_ptr(), -1, &mut r_name, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
-
-                SelectObject(hdc, app.font_sub);
-                SetTextColor(hdc, pal.muted);
-                let mut sub_w = to_wide(&entry.subtitle);
-                let mut r_sub = make_rect(text_left, row_rc.top + px(app.dpi, 21), row_rc.right - right_pad, row_rc.bottom - px(app.dpi, 2));
-                DrawTextW(hdc, sub_w.as_mut_ptr(), -1, &mut r_sub, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
-
-                if ranked_item.is_pinned {
-                    SelectObject(hdc, app.font_small);
-                    SetTextColor(hdc, pal.pin_badge);
-                    let mut pin_w = to_wide("PIN");
-                    let mut r_pin = make_rect(row_rc.right - px(app.dpi, 46), row_rc.top, row_rc.right - px(app.dpi, 10), row_rc.bottom);
-                    DrawTextW(hdc, pin_w.as_mut_ptr(), -1, &mut r_pin, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
-                }
+                let mut lbl_rc = make_rect(
+                    trc.left + px(app.dpi, 4),
+                    iy + icon_sz + px(app.dpi, 6),
+                    trc.right - px(app.dpi, 4),
+                    trc.bottom - px(app.dpi, 4),
+                );
+                DrawTextW(
+                    hdc,
+                    name_w.as_mut_ptr(),
+                    -1,
+                    &mut lbl_rc,
+                    DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
             }
         }
 
-        // Footer bar buttons
-        let buttons = app.footer_buttons();
+        // Footer left: user badge + name
+        let av_sz = px(app.dpi, 26);
+        let av_x = pad;
+        let av_y = footer_top + (px(app.dpi, FOOTER_H_96) - av_sz) / 2;
+        let av_br = CreateSolidBrush(pal.pill_bg);
+        let pb = SelectObject(hdc, av_br);
+        Ellipse(hdc, av_x, av_y, av_x + av_sz, av_y + av_sz);
+        SelectObject(hdc, pb);
+        DeleteObject(av_br);
+
+        let initial: String = app
+            .user_display
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "V".to_string());
         SelectObject(hdc, app.font_small);
+        SetTextColor(hdc, pal.text);
+        let mut init_w = to_wide(&initial);
+        let mut init_rc = make_rect(av_x, av_y, av_x + av_sz, av_y + av_sz);
+        DrawTextW(hdc, init_w.as_mut_ptr(), -1, &mut init_rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+
+        let mut user_w = to_wide(&app.user_display);
+        let mut user_rc = make_rect(av_x + av_sz + px(app.dpi, 10), footer_top, rc.right / 2, rc.bottom);
+        DrawTextW(hdc, user_w.as_mut_ptr(), -1, &mut user_rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+
+        // Footer right: compact quick buttons
+        let buttons = app.footer_buttons();
         for (idx, btn) in buttons.iter().enumerate() {
             let hov = app.hover_footer == Some(idx);
-            let br = CreateSolidBrush(if hov { pal.row_hover } else { pal.surface });
-            let pb = SelectObject(hdc, br);
-            RoundRect(hdc, btn.rc.left, btn.rc.top, btn.rc.right, btn.rc.bottom, px(app.dpi, 6), px(app.dpi, 6));
-            SelectObject(hdc, pb);
-            DeleteObject(br);
-            SetTextColor(hdc, if hov { pal.accent } else { pal.text });
+            if hov {
+                let br = CreateSolidBrush(pal.tile_hover);
+                let p = CreatePen(PS_SOLID, 1, pal.tile_hover);
+                let pbh = SelectObject(hdc, br);
+                let pph = SelectObject(hdc, p);
+                RoundRect(hdc, btn.rc.left, btn.rc.top, btn.rc.right, btn.rc.bottom, px(app.dpi, 6), px(app.dpi, 6));
+                SelectObject(hdc, pbh);
+                SelectObject(hdc, pph);
+                DeleteObject(br);
+                DeleteObject(p);
+            }
+            SetTextColor(hdc, if hov { pal.accent } else { pal.muted });
             let mut lbl = to_wide(btn.label);
             let mut r = btn.rc;
-            DrawTextW(hdc, lbl.as_mut_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | 1);
+            DrawTextW(hdc, lbl.as_mut_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
         }
 
         SelectObject(hdc, old_font);
@@ -1185,7 +1402,7 @@ mod win_app {
             }
             IDM_REFRESH => {
                 with_app(|a| {
-                    spawn_full_index_refresh(a.hwnd, Arc::clone(&a.pending_entries), a.cache_path.clone());
+                    spawn_full_index_refresh(a.hwnd, Arc::clone(&a.pending), a.cache_path.clone());
                 });
             }
             IDM_POS_LEFT => {
@@ -1215,9 +1432,9 @@ mod win_app {
         }
     }
 
-    unsafe fn show_row_context_menu(hwnd: HWND, row_idx: usize) {
+    unsafe fn show_row_context_menu(hwnd: HWND, tile_idx: usize) {
         let Some((pinned, shortcut_path)) = with_app(|a| {
-            let r = a.ranked.get(row_idx)?;
+            let r = a.ranked.get(tile_idx)?;
             let e = &a.entries[r.index];
             let p = match &e.launch {
                 LaunchTarget::Shortcut(s) => Some(s.clone()),
@@ -1234,7 +1451,7 @@ mod win_app {
         if !menu.is_null() {
             let l1 = to_wide("Open");
             AppendMenuW(menu, MF_STRING, IDM_ROW_LAUNCH, l1.as_ptr());
-            let l2 = to_wide(if pinned { "Unpin from Top" } else { "Pin to Top (Ctrl+P)" });
+            let l2 = to_wide(if pinned { "Unpin from Pinned" } else { "Pin to Pinned (Ctrl+P)" });
             AppendMenuW(menu, MF_STRING, IDM_ROW_PIN, l2.as_ptr());
             if shortcut_path.is_some() {
                 let l3 = to_wide("Open File Location");
@@ -1247,12 +1464,12 @@ mod win_app {
             match cmd {
                 IDM_ROW_LAUNCH => {
                     with_app(|a| {
-                        a.selected = row_idx;
+                        a.selected = tile_idx;
                         a.launch_selected();
                     });
                 }
                 IDM_ROW_PIN => {
-                    with_app(|a| a.toggle_pin_at(row_idx));
+                    with_app(|a| a.toggle_pin_at(tile_idx));
                 }
                 IDM_ROW_LOCATION => {
                     if let Some(p) = shortcut_path {
@@ -1279,27 +1496,44 @@ mod win_app {
             let vk = wp as u16;
             let ctrl = (GetKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0;
             if vk == VK_ESCAPE {
-                with_app(|a| a.hide_launcher());
+                with_app(|a| {
+                    if !a.query.is_empty() {
+                        a.query.clear();
+                        let empty = to_wide("");
+                        SetWindowTextW(a.edit_hwnd, empty.as_ptr());
+                        a.selected = 0;
+                        a.scroll_row = 0;
+                        a.rebuild_ranked();
+                        a.repaint_now();
+                    } else {
+                        a.hide_launcher();
+                    }
+                });
                 return 0;
             }
             if vk == VK_RETURN {
                 with_app(|a| a.launch_selected());
                 return 0;
             }
-            if vk == VK_DOWN || vk == VK_UP || vk == VK_PRIOR || vk == VK_NEXT {
+            let nav_lr = (vk == VK_LEFT || vk == VK_RIGHT)
+                && with_app(|a| a.query.is_empty()).unwrap_or(false);
+            if vk == VK_DOWN || vk == VK_UP || vk == VK_PRIOR || vk == VK_NEXT || nav_lr {
                 with_app(|a| {
                     if a.ranked.is_empty() {
                         return;
                     }
-                    let vis = a.visible_rows();
+                    let last = a.ranked.len() - 1;
+                    let page = a.visible_rows() * GRID_COLS;
                     match vk {
-                        x if x == VK_DOWN => a.selected = (a.selected + 1).min(a.ranked.len() - 1),
-                        x if x == VK_UP => a.selected = a.selected.saturating_sub(1),
-                        x if x == VK_NEXT => a.selected = (a.selected + vis).min(a.ranked.len() - 1),
-                        _ => a.selected = a.selected.saturating_sub(vis),
+                        x if x == VK_RIGHT => a.selected = (a.selected + 1).min(last),
+                        x if x == VK_LEFT => a.selected = a.selected.saturating_sub(1),
+                        x if x == VK_DOWN => a.selected = (a.selected + GRID_COLS).min(last),
+                        x if x == VK_UP => a.selected = a.selected.saturating_sub(GRID_COLS),
+                        x if x == VK_NEXT => a.selected = (a.selected + page).min(last),
+                        _ => a.selected = a.selected.saturating_sub(page),
                     }
                     a.ensure_selected_visible();
-                    a.invalidate();
+                    a.repaint_now();
                 });
                 return 0;
             }
@@ -1310,9 +1544,9 @@ mod win_app {
                         ViewTab::AllApps => ViewTab::Home,
                     };
                     a.selected = 0;
-                    a.scroll = 0;
+                    a.scroll_row = 0;
                     a.rebuild_ranked();
-                    a.invalidate();
+                    a.repaint_now();
                 });
                 return 0;
             }
@@ -1325,17 +1559,22 @@ mod win_app {
             }
             if vk == VK_F5 {
                 with_app(|a| {
-                    spawn_full_index_refresh(a.hwnd, Arc::clone(&a.pending_entries), a.cache_path.clone());
+                    spawn_full_index_refresh(a.hwnd, Arc::clone(&a.pending), a.cache_path.clone());
                 });
                 return 0;
             }
         }
         let prev = with_app(|a| a.old_edit_proc).flatten();
-        if let Some(proc_fn) = prev {
+        let ret = if let Some(proc_fn) = prev {
             CallWindowProcW(Some(proc_fn), hwnd, msg, wp, lp)
         } else {
             DefWindowProcW(hwnd, msg, wp, lp)
+        };
+        // Immediately sync search reduction on any edit key/char/paste/cut message.
+        if matches!(msg, WM_KEYDOWN | 0x0102 | 0x0302 | 0x0300 | 0x0303) {
+            with_app(|a| a.sync_query_from_edit());
         }
+        ret
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -1364,9 +1603,17 @@ mod win_app {
             }
             WM_APPS_READY => {
                 with_app(|a| {
-                    let next = a.pending_entries.lock().ok().and_then(|mut g| g.take());
-                    if let Some(list) = next {
-                        a.entries = list;
+                    let next = a.pending.lock().ok().and_then(|mut g| g.take());
+                    if let Some(pkg) = next {
+                        a.entries = pkg.entries;
+                        for (id, h_raw) in pkg.icons {
+                            let new_h = h_raw as HICON;
+                            if let Some(old_h) = a.icon_cache.insert(id, new_h) {
+                                if !old_h.is_null() && old_h != new_h {
+                                    DestroyIcon(old_h);
+                                }
+                            }
+                        }
                         a.rebuild_ranked();
                         a.invalidate();
                     }
@@ -1386,15 +1633,7 @@ mod win_app {
             WM_COMMAND => {
                 let code = ((wp >> 16) & 0xFFFF) as u32;
                 if code == EN_CHANGE {
-                    with_app(|a| {
-                        let mut buf = [0u16; 256];
-                        let len = GetWindowTextW(a.edit_hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize;
-                        a.query = String::from_utf16_lossy(&buf[..len]);
-                        a.selected = 0;
-                        a.scroll = 0;
-                        a.rebuild_ranked();
-                        a.invalidate();
-                    });
+                    with_app(|a| a.sync_query_from_edit());
                     return 0;
                 }
             }
@@ -1402,7 +1641,7 @@ mod win_app {
                 return with_app(|a| {
                     let hdc = wp as HDC;
                     SetTextColor(hdc, a.pal().text);
-                    SetBkColor(hdc, a.pal().input_bg);
+                    SetBkColor(hdc, a.pal().search_bg);
                     a.br_input as isize
                 })
                 .unwrap_or(0);
@@ -1410,13 +1649,15 @@ mod win_app {
             WM_MOUSEMOVE => {
                 let pt = point_from_lparam(lp);
                 with_app(|a| {
-                    let hr = a.hit_row(pt);
+                    let ht = a.hit_tile(pt);
+                    let ha = a.query.trim().is_empty() && in_rect(pt, a.all_apps_btn_rect());
                     let hf = a.footer_buttons().iter().position(|b| in_rect(pt, b.rc));
-                    if hr != a.hover_row || hf != a.hover_footer {
-                        a.hover_row = hr;
+                    if ht != a.hover_tile || ha != a.hover_all_btn || hf != a.hover_footer {
+                        a.hover_tile = ht;
+                        a.hover_all_btn = ha;
                         a.hover_footer = hf;
-                        if let Some(r) = hr {
-                            a.selected = r;
+                        if let Some(t) = ht {
+                            a.selected = t;
                         }
                         a.invalidate();
                     }
@@ -1427,11 +1668,11 @@ mod win_app {
                 let delta = ((wp >> 16) & 0xFFFF) as u16 as i16;
                 with_app(|a| {
                     let vis = a.visible_rows();
-                    let max_scroll = a.ranked.len().saturating_sub(vis);
+                    let max_scroll = a.total_rows().saturating_sub(vis);
                     if delta > 0 {
-                        a.scroll = a.scroll.saturating_sub(3);
+                        a.scroll_row = a.scroll_row.saturating_sub(1);
                     } else {
-                        a.scroll = (a.scroll + 3).min(max_scroll);
+                        a.scroll_row = (a.scroll_row + 1).min(max_scroll);
                     }
                     a.invalidate();
                 });
@@ -1439,47 +1680,59 @@ mod win_app {
             }
             WM_LBUTTONDOWN => {
                 let pt = point_from_lparam(lp);
-                let footer_act = with_app(|a| {
-                    let (rc_home, rc_all) = a.tab_rects();
-                    if in_rect(pt, rc_home) {
-                        a.tab = ViewTab::Home;
+                let footer_click = with_app(|a| {
+                    if a.query.trim().is_empty() && in_rect(pt, a.all_apps_btn_rect()) {
+                        a.tab = match a.tab {
+                            ViewTab::Home => ViewTab::AllApps,
+                            ViewTab::AllApps => ViewTab::Home,
+                        };
                         a.selected = 0;
-                        a.scroll = 0;
+                        a.scroll_row = 0;
                         a.rebuild_ranked();
-                        a.invalidate();
+                        a.repaint_now();
                         return None;
                     }
-                    if in_rect(pt, rc_all) {
-                        a.tab = ViewTab::AllApps;
-                        a.selected = 0;
-                        a.scroll = 0;
-                        a.rebuild_ranked();
-                        a.invalidate();
-                        return None;
-                    }
-                    if let Some(row) = a.hit_row(pt) {
-                        a.selected = row;
+                    if let Some(tile) = a.hit_tile(pt) {
+                        a.selected = tile;
                         a.launch_selected();
                         return None;
                     }
                     for btn in a.footer_buttons() {
                         if in_rect(pt, btn.rc) {
-                            a.hide_launcher();
-                            return Some(btn.action);
+                            return Some(btn.kind);
                         }
                     }
                     None
                 })
                 .flatten();
-                if let Some(act) = footer_act {
-                    execute_system_action(hwnd, act);
+                if let Some(kind) = footer_click {
+                    match kind {
+                        FooterKind::Files => {
+                            with_app(|a| a.hide_launcher());
+                            execute_system_action(hwnd, SystemAction::Explorer);
+                        }
+                        FooterKind::Downloads => {
+                            with_app(|a| a.hide_launcher());
+                            if let Ok(profile) = env::var("USERPROFILE") {
+                                let dl = PathBuf::from(profile).join("Downloads");
+                                let verb = to_wide("open");
+                                let p = to_wide(&dl.to_string_lossy());
+                                ShellExecuteW(null_mut(), verb.as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                            }
+                        }
+                        FooterKind::Settings => {
+                            with_app(|a| a.hide_launcher());
+                            execute_system_action(hwnd, SystemAction::Settings);
+                        }
+                        FooterKind::Power => show_power_menu(hwnd),
+                    }
                 }
                 return 0;
             }
             WM_RBUTTONUP => {
                 let pt = point_from_lparam(lp);
-                if let Some(row) = with_app(|a| a.hit_row(pt)).flatten() {
-                    show_row_context_menu(hwnd, row);
+                if let Some(tile) = with_app(|a| a.hit_tile(pt)).flatten() {
+                    show_row_context_menu(hwnd, tile);
                 }
                 return 0;
             }
@@ -1519,8 +1772,8 @@ mod win_app {
                         DeleteObject(a.br_input);
                     }
                     DeleteObject(a.font_search);
-                    DeleteObject(a.font_title);
-                    DeleteObject(a.font_sub);
+                    DeleteObject(a.font_hdr);
+                    DeleteObject(a.font_tile);
                     DeleteObject(a.font_small);
                 });
                 PostQuitMessage(0);
@@ -1595,19 +1848,19 @@ mod win_app {
                 edit_cls.as_ptr(),
                 null(),
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-                pad + px(dpi, 10),
-                pad + px(dpi, 8),
-                px(dpi, WIN_W_96) - pad * 2 - px(dpi, 20),
-                sh - px(dpi, 14),
+                pad + px(dpi, 36),
+                pad + px(dpi, 9),
+                px(dpi, WIN_W_96) - pad * 2 - px(dpi, 50),
+                sh - px(dpi, 16),
                 hwnd,
-                null_mut(),
+                std::ptr::without_provenance_mut(101),
                 hinst,
                 null(),
             );
 
-            let font_search = mk_font(dpi, 15, FW_NORMAL as i32);
-            let font_title = mk_font(dpi, 13, FW_SEMIBOLD as i32);
-            let font_sub = mk_font(dpi, 11, FW_NORMAL as i32);
+            let font_search = mk_font(dpi, 14, FW_NORMAL as i32);
+            let font_hdr = mk_font(dpi, 14, FW_SEMIBOLD as i32);
+            let font_tile = mk_font(dpi, 11, FW_NORMAL as i32);
             let font_small = mk_font(dpi, 11, FW_MEDIUM as i32);
 
             SendMessageW(edit_hwnd, WM_SETFONT, font_search as usize, 1);
@@ -1617,6 +1870,9 @@ mod win_app {
                 (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
                 0,
             );
+            let cue = to_wide("Search apps");
+            SendMessageW(edit_hwnd, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+
             let prev_proc_raw = SetWindowLongPtrW(
                 edit_hwnd,
                 GWLP_WNDPROC,
@@ -1640,7 +1896,11 @@ mod win_app {
             } else {
                 cached
             };
-            let pending_entries = Arc::new(Mutex::new(None));
+            let pending = Arc::new(Mutex::new(None));
+            let user_display = env::var("USERNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "User".to_string());
 
             let mut app = AppRuntime {
                 hwnd,
@@ -1652,9 +1912,10 @@ mod win_app {
                 light: false,
                 br_input: null_mut(),
                 font_search,
-                font_title,
-                font_sub,
+                font_hdr,
+                font_tile,
                 font_small,
+                user_display,
                 visible: false,
                 suppress_blur: false,
                 tab: ViewTab::Home,
@@ -1662,14 +1923,15 @@ mod win_app {
                 entries: initial_entries,
                 ranked: Vec::new(),
                 selected: 0,
-                scroll: 0,
-                hover_row: None,
+                scroll_row: 0,
+                hover_tile: None,
+                hover_all_btn: false,
                 hover_footer: None,
                 state,
                 state_path,
                 cache_path: cache_path.clone(),
                 icon_cache: HashMap::new(),
-                pending_entries: Arc::clone(&pending_entries),
+                pending: Arc::clone(&pending),
             };
             app.update_theme_resources();
             app.rebuild_ranked();
@@ -1688,8 +1950,8 @@ mod win_app {
                 );
             }
 
-            // Refresh full app + UWP/PWA index once on background thread (exits cleanly, 0 idle threads)
-            spawn_full_index_refresh(hwnd, pending_entries, cache_path);
+            // Refresh full app + UWP/PWA index and pre-load all 32x32 icons once on background thread
+            spawn_full_index_refresh(hwnd, pending, cache_path);
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
