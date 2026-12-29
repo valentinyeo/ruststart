@@ -26,7 +26,7 @@ def main():
     assert ver.startswith("ruststart "), f"unexpected --version: {ver}"
 
     doc = run([bin_path, "--doctor"])
-    assert "ok version=" in doc and "hook_free=true" in doc and "explorer_injection=false" in doc, doc
+    assert "ok version=" in doc and "explorer_injection=false" in doc, doc
 
     st = run([bin_path, "--self-test"])
     assert "self-test ok" in st, st
@@ -59,11 +59,10 @@ def main():
         out_wt = run([bin_path, "--search", "wt"], env=env)
         assert out_wt.splitlines()[0].startswith("Windows Terminal |"), f"acronym failed:\n{out_wt}"
 
-    # Static zero-hook and zero-timer footprint checks
+    # Static zero-timer footprint check
     src_root = pathlib.Path(__file__).resolve().parents[4] / "src"
     for rs in src_root.rglob("*.rs"):
         txt = rs.read_text(encoding="utf-8", errors="ignore")
-        assert "WH_KEYBOARD_LL" not in txt, f"Forbidden keyboard hook in {rs}"
         assert "SetTimer" not in txt, f"Forbidden polling timer in {rs}"
 
     print(f"VERIFY OK: {ver} | {doc} | {st}")

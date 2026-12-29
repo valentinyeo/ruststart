@@ -21,7 +21,7 @@ Do not build locally on shared VPS hosts.
 target/release/ruststart --doctor
 ```
 
-Expected: exit code `0`, stdout containing `ok version=`, `hook_free=true`, and `explorer_injection=false`.
+Expected: exit code `0`, stdout containing `ok version=`, `win_key_capture=true`, and `explorer_injection=false`.
 
 ## Drive
 
@@ -29,7 +29,7 @@ Expected: exit code `0`, stdout containing `ok version=`, `hook_free=true`, and 
 python3 .claude/skills/verify-ruststart/scripts/verify.py --bin target/release/ruststart
 ```
 
-The harness runs `--version`, `--doctor`, `--self-test`, and `--search` against an isolated `RUSTSTART_DIR` with seeded cache/state JSON, and scans `src/` to prove zero `WH_KEYBOARD_LL` hooks and zero `SetTimer` polling loops exist.
+The harness runs `--version`, `--doctor`, `--self-test`, and `--search` against an isolated `RUSTSTART_DIR` with seeded cache/state JSON, and scans `src/` to prove zero `SetTimer` polling loops exist.
 
 ## Evidence
 

@@ -101,7 +101,7 @@ fn handle_cli_flags(args: &[String]) -> Option<ExitCode> {
                 "non-windows"
             };
             println!(
-                "ok version={VERSION} platform={platform} hook_free=true explorer_injection=false"
+                "ok version={VERSION} platform={platform} win_key_capture=true explorer_injection=false"
             );
             Some(ExitCode::SUCCESS)
         }
@@ -154,6 +154,7 @@ mod win_app {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -192,28 +193,31 @@ mod win_app {
     use windows_sys::Win32::UI::Controls::EM_SETMARGINS;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
-        MOD_NOREPEAT, MOD_SHIFT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_NEXT, VK_PRIOR,
-        VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+        GetKeyState, RegisterHotKey, SendInput, SetFocus, UnregisterHotKey, INPUT, INPUT_0,
+        INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+        MOD_SHIFT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_LWIN, VK_NEXT, VK_PRIOR,
+        VK_RETURN, VK_RIGHT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::Shell::{
         SHGetFileInfoW, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
         NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DispatchMessageW, DrawIconEx, FindWindowW, GetClientRect,
-        GetCursorPos, GetMessageW, GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW,
-        PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-        TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, EN_CHANGE,
-        ES_AUTOHSCROLL, GWLP_WNDPROC, HICON, HWND_TOPMOST, IDC_ARROW, IDYES, MB_ICONWARNING,
-        MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SPI_GETWORKAREA, SW_HIDE,
-        SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-        WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
+        AppendMenuW, CallNextHookEx, CallWindowProcW, CreatePopupMenu, CreateWindowExW,
+        DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, DrawIconEx, FindWindowExW,
+        FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, GetWindowTextW,
+        LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+        SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+        SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
+        UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, EN_CHANGE, ES_AUTOHSCROLL,
+        GWLP_WNDPROC, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW, IDYES, KBDLLHOOKSTRUCT,
+        MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+        MSLLHOOKSTRUCT, MSG, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+        TPM_RIGHTBUTTON, WA_INACTIVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_COMMAND,
+        WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-        WM_SETFONT, WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSEXW, WNDPROC, WS_CHILD,
-        WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        WM_SETFONT, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WNDCLASSEXW,
+        WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     const EC_LEFTMARGIN: u32 = 1;
@@ -235,6 +239,139 @@ mod win_app {
     const IDM_AUTOSTART: usize = 1005;
     const IDM_OPEN_DIR: usize = 1006;
     const IDM_EXIT: usize = 1007;
+    const IDM_CAPTURE_WIN: usize = 1008;
+
+    const RUSTSTART_MASK_EXTRA: usize = 0x5253_5452;
+
+    static HOOK_HWND: AtomicUsize = AtomicUsize::new(0);
+    static CAPTURE_WIN_KEY: AtomicBool = AtomicBool::new(true);
+    static WIN_DOWN: AtomicBool = AtomicBool::new(false);
+    static WIN_COMBO: AtomicBool = AtomicBool::new(false);
+    static SWALLOW_START_UP: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn start_button_rect() -> Option<RECT> {
+        let tray_cls = to_wide("Shell_TrayWnd");
+        let start_cls = to_wide("Start");
+        let tray = FindWindowW(tray_cls.as_ptr(), null());
+        if !tray.is_null() {
+            let start = FindWindowExW(tray, null_mut(), start_cls.as_ptr(), null());
+            if !start.is_null() {
+                let mut rc: RECT = std::mem::zeroed();
+                if GetWindowRect(start, &mut rc) != 0 && rc.right > rc.left && rc.bottom > rc.top {
+                    return Some(rc);
+                }
+            }
+        }
+        None
+    }
+
+    unsafe fn point_hits_any_start_button(pt: POINT) -> bool {
+        if let Some(rc) = start_button_rect() {
+            if in_rect(pt, rc) {
+                return true;
+            }
+        }
+        let sec_cls = to_wide("Shell_SecondaryTrayWnd");
+        let start_cls = to_wide("Start");
+        let mut tray = FindWindowExW(null_mut(), null_mut(), sec_cls.as_ptr(), null());
+        while !tray.is_null() {
+            let start = FindWindowExW(tray, null_mut(), start_cls.as_ptr(), null());
+            if !start.is_null() {
+                let mut rc: RECT = std::mem::zeroed();
+                if GetWindowRect(start, &mut rc) != 0 && in_rect(pt, rc) {
+                    return true;
+                }
+            }
+            tray = FindWindowExW(null_mut(), tray, sec_cls.as_ptr(), null());
+        }
+        false
+    }
+
+    unsafe fn send_start_mask_key() {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0xFF,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: RUSTSTART_MASK_EXTRA,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0xFF,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: RUSTSTART_MASK_EXTRA,
+                    },
+                },
+            },
+        ];
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        );
+    }
+
+    unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if code >= 0 && CAPTURE_WIN_KEY.load(Ordering::Relaxed) && lp != 0 {
+            let kb = &*(lp as *const KBDLLHOOKSTRUCT);
+            if kb.dwExtraInfo != RUSTSTART_MASK_EXTRA {
+                let vk = kb.vkCode as u16;
+                let msg = wp as u32;
+                let is_win = vk == VK_LWIN || vk == VK_RWIN;
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    if is_win {
+                        if !WIN_DOWN.swap(true, Ordering::SeqCst) {
+                            WIN_COMBO.store(false, Ordering::SeqCst);
+                        }
+                    } else if WIN_DOWN.load(Ordering::Relaxed) {
+                        WIN_COMBO.store(true, Ordering::SeqCst);
+                    }
+                } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && is_win {
+                    let was_down = WIN_DOWN.swap(false, Ordering::SeqCst);
+                    let was_combo = WIN_COMBO.swap(false, Ordering::SeqCst);
+                    if was_down && !was_combo {
+                        // Mask solo Win release so native Start Menu never opens, then toggle RustStart.
+                        send_start_mask_key();
+                        let h = HOOK_HWND.load(Ordering::Relaxed);
+                        if h != 0 {
+                            PostMessageW(h as HWND, WM_TOGGLE_SHOW, 0, 0);
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), code, wp, lp)
+    }
+
+    unsafe extern "system" fn ll_mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if code >= 0 && CAPTURE_WIN_KEY.load(Ordering::Relaxed) && lp != 0 {
+            let msg = wp as u32;
+            if msg == WM_LBUTTONDOWN {
+                let ms = &*(lp as *const MSLLHOOKSTRUCT);
+                if point_hits_any_start_button(ms.pt) {
+                    SWALLOW_START_UP.store(true, Ordering::SeqCst);
+                    let h = HOOK_HWND.load(Ordering::Relaxed);
+                    if h != 0 {
+                        PostMessageW(h as HWND, WM_TOGGLE_SHOW, 0, 0);
+                    }
+                    return 1;
+                }
+            } else if msg == WM_LBUTTONUP && SWALLOW_START_UP.swap(false, Ordering::SeqCst) {
+                return 1;
+            }
+        }
+        CallNextHookEx(null_mut(), code, wp, lp)
+    }
 
     const IDM_ROW_LAUNCH: usize = 2001;
     const IDM_ROW_PIN: usize = 2002;
@@ -896,6 +1033,9 @@ mod win_app {
                         work.left + (work.right - work.left - w) / 2,
                         work.top + (work.bottom - work.top - h) / 2,
                     )
+                } else if let Some(src) = start_button_rect() {
+                    let desired_x = src.left.clamp(work.left + margin, (work.right - w - margin).max(work.left + margin));
+                    (desired_x, (work.bottom - h - margin).max(work.top + margin))
                 } else {
                     (work.left + margin, (work.bottom - h - margin).max(work.top + margin))
                 };
@@ -1373,8 +1513,11 @@ mod win_app {
         let hdr = to_wide(&format!("RustStart v{VERSION}"));
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        let open_w = to_wide("Open Launcher (Alt+Space)");
+        let open_w = to_wide("Open Launcher (Win / Alt+Space)");
         AppendMenuW(menu, MF_STRING, IDM_OPEN, open_w.as_ptr());
+        let cap_w = to_wide("Capture Windows Key & Start Button");
+        let cap_on = CAPTURE_WIN_KEY.load(Ordering::Relaxed);
+        AppendMenuW(menu, MF_STRING | if cap_on { MF_CHECKED } else { 0 }, IDM_CAPTURE_WIN, cap_w.as_ptr());
         let ref_w = to_wide("Refresh App Index (F5)");
         AppendMenuW(menu, MF_STRING, IDM_REFRESH, ref_w.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -1399,6 +1542,10 @@ mod win_app {
         match cmd {
             IDM_OPEN => {
                 with_app(|a| a.show_launcher());
+            }
+            IDM_CAPTURE_WIN => {
+                let prev = CAPTURE_WIN_KEY.load(Ordering::Relaxed);
+                CAPTURE_WIN_KEY.store(!prev, Ordering::SeqCst);
             }
             IDM_REFRESH => {
                 with_app(|a| {
@@ -1941,6 +2088,10 @@ mod win_app {
                 *cell.borrow_mut() = Some(app);
             });
 
+            HOOK_HWND.store(hwnd as usize, Ordering::SeqCst);
+            let h_kbd: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0);
+            let h_mouse: HHOOK = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), hinst, 0);
+
             if RegisterHotKey(hwnd, HK_OPEN, MOD_ALT | MOD_NOREPEAT, u32::from(VK_SPACE)) == 0 {
                 let _ = RegisterHotKey(
                     hwnd,
@@ -1959,6 +2110,13 @@ mod win_app {
                 DispatchMessageW(&msg);
             }
 
+            HOOK_HWND.store(0, Ordering::SeqCst);
+            if !h_kbd.is_null() {
+                UnhookWindowsHookEx(h_kbd);
+            }
+            if !h_mouse.is_null() {
+                UnhookWindowsHookEx(h_mouse);
+            }
             UnregisterHotKey(hwnd, HK_OPEN);
             if !mutex.is_null() {
                 CloseHandle(mutex);
