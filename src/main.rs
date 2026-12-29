@@ -173,8 +173,8 @@ mod win_app {
 
     use crate::VERSION;
     use ruststart::core::model::{
-        classify_entry_kind, deduplicate_entries, is_junk_shortcut, AppEntry, EntryKind,
-        EntrySource, LaunchTarget, SystemAction,
+        classify_entry_kind, deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource,
+        LaunchTarget, SystemAction,
     };
     use ruststart::core::search::{rank_entries, RankedEntry, SortOrder, ViewTab};
     use ruststart::core::state::{load_app_cache, save_app_cache, LauncherState};
@@ -672,47 +672,83 @@ mod win_app {
     fn scan_start_apps_lnk_and_usage_powershell(
         lnk_paths: &[String],
     ) -> (Vec<AppEntry>, HashMap<String, LnkMeta>, HashMap<String, u32>) {
-        // Resolve .lnk targets/icons, UWP/Store apps, and Windows UserAssist counts in one background pass.
-        let mut lnk_file_arg = String::new();
-        let tmp_list = env::temp_dir().join("ruststart_lnks.txt");
-        if !lnk_paths.is_empty() && fs::write(&tmp_list, lnk_paths.join("\n")).is_ok() {
-            lnk_file_arg = tmp_list.to_string_lossy().to_string();
-        }
-        let script = concat!(
-            "function Rot13($s){$c=$s.ToCharArray();for($i=0;$i -lt $c.Length;$i++){",
-            "$v=[int]$c[$i];if($v -ge 65 -and $v -le 90){$c[$i]=[char]((($v-65+13)%26)+65)}",
-            "elseif($v -ge 97 -and $v -le 122){$c[$i]=[char]((($v-97+13)%26)+97)}} -join $c};",
-            "$apps=@(Get-StartApps | Select-Object Name,AppID);",
-            "$lnks=@{};$lf=$env:RS_LNK_LIST;",
-            "if($lf -and (Test-Path $lf)){$ws=New-Object -ComObject WScript.Shell;",
-            "foreach($p in (Get-Content $lf -Encoding UTF8)){if(!$p){continue}",
-            "try{$sc=$ws.CreateShortcut($p);$t=$sc.TargetPath;$ic=$sc.IconLocation;",
-            "$ex=$true;if($t -and $t -notmatch '%'){ $ex=Test-Path $t };",
-            "$lnks[$p.ToLowerInvariant()]=@{t=$t;i=$ic;e=$ex}}catch{}}};",
-            "$ua=@{};",
-            "Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist' -ErrorAction SilentlyContinue | ForEach-Object {",
-            "$ck=Join-Path $_.PSPath 'Count';if(Test-Path $ck){",
-            "(Get-ItemProperty $ck).PSObject.Properties | Where-Object {$_.Name -notlike 'PS*' -and $_.Value -is [byte[]] -and $_.Value.Length -ge 68} | ForEach-Object {",
-            "$n=(Rot13 $_.Name);$cnt=[BitConverter]::ToUInt32($_.Value,4);",
-            "if($cnt -gt 0){$ua[$n]=$cnt}}}}; ",
-            "@{apps=$apps;lnks=$lnks;ua=$ua} | ConvertTo-Json -Depth 4 -Compress"
-        );
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW);
-        if !lnk_file_arg.is_empty() {
-            cmd.env("RS_LNK_LIST", &lnk_file_arg);
-        }
-        let output = cmd.output();
-        let _ = fs::remove_file(&tmp_list);
+        // Write a clean UTF-8 .ps1 script and JSON output file to avoid CLI quoting/encoding issues.
+        let tmp_dir = env::temp_dir();
+        let tmp_list = tmp_dir.join("ruststart_lnks.txt");
+        let tmp_ps1 = tmp_dir.join("ruststart_idx.ps1");
+        let tmp_out = tmp_dir.join("ruststart_idx.json");
 
-        let Ok(out) = output else {
-            return (Vec::new(), HashMap::new(), HashMap::new());
-        };
-        if !out.status.success() {
+        let _ = fs::write(&tmp_list, lnk_paths.join("\n"));
+        let ps1_code = r#"param([string]$LnkList, [string]$OutJson)
+function Rot13([string]$s) {
+  $c = $s.ToCharArray()
+  for ($i = 0; $i -lt $c.Length; $i++) {
+    $v = [int]$c[$i]
+    if ($v -ge 65 -and $v -le 90) { $c[$i] = [char]((($v - 65 + 13) % 26) + 65) }
+    elseif ($v -ge 97 -and $v -le 122) { $c[$i] = [char]((($v - 97 + 13) % 26) + 97) }
+  }
+  return (-join $c)
+}
+$apps = @(Get-StartApps | Select-Object Name, AppID)
+$lnks = @{}
+if ($LnkList -and (Test-Path -LiteralPath $LnkList)) {
+  $ws = New-Object -ComObject WScript.Shell
+  foreach ($p in (Get-Content -LiteralPath $LnkList -Encoding UTF8)) {
+    if (-not $p) { continue }
+    try {
+      $sc = $ws.CreateShortcut($p)
+      $t = [System.Environment]::ExpandEnvironmentVariables([string]$sc.TargetPath)
+      $ic = [System.Environment]::ExpandEnvironmentVariables([string]$sc.IconLocation)
+      $ex = $true
+      if ($t -and -not $t.Contains("%")) { $ex = Test-Path -LiteralPath $t }
+      $lnks[$p.ToLowerInvariant()] = @{ t = $t; i = $ic; e = $ex }
+    } catch {}
+  }
+}
+$ua = @{}
+Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist" -ErrorAction SilentlyContinue | ForEach-Object {
+  $ck = Join-Path $_.PSPath "Count"
+  if (Test-Path -LiteralPath $ck) {
+    (Get-ItemProperty -LiteralPath $ck).PSObject.Properties | Where-Object { $_.Name -notlike "PS*" -and $_.Value -is [byte[]] -and $_.Value.Length -ge 68 } | ForEach-Object {
+      $n = Rot13 $_.Name
+      $cnt = [BitConverter]::ToUInt32($_.Value, 4)
+      if ($cnt -gt 0) { $ua[$n] = $cnt }
+    }
+  }
+}
+$json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Compress
+[System.IO.File]::WriteAllText($OutJson, $json, [System.Text.UTF8Encoding]::new($false))
+"#;
+        if fs::write(&tmp_ps1, ps1_code).is_err() {
+            let _ = fs::remove_file(&tmp_list);
             return (Vec::new(), HashMap::new(), HashMap::new());
         }
-        let raw = String::from_utf8_lossy(&out.stdout);
+
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&tmp_ps1)
+            .arg("-LnkList")
+            .arg(&tmp_list)
+            .arg("-OutJson")
+            .arg(&tmp_out)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+
+        let raw = if matches!(status, Ok(s) if s.success()) {
+            fs::read_to_string(&tmp_out).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let _ = fs::remove_file(&tmp_list);
+        let _ = fs::remove_file(&tmp_ps1);
+        let _ = fs::remove_file(&tmp_out);
+
         let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
             return (Vec::new(), HashMap::new(), HashMap::new());
         };
@@ -852,6 +888,10 @@ mod win_app {
         if n > 0 && !large.is_null() {
             return large as usize;
         }
+        // Never ask SHGetFileInfoW directly on a .lnk file (that draws a Windows shortcut arrow overlay).
+        if clean.to_ascii_lowercase().ends_with(".lnk") {
+            return 0;
+        }
         unsafe {
             let mut sfi: SHFILEINFOW = std::mem::zeroed();
             let ok = SHGetFileInfoW(
@@ -950,6 +990,14 @@ mod win_app {
                 }
                 if let Some(&c) = ua_counts.get(&e.normalized_name()) {
                     best = best.max(c);
+                }
+                if let Some(ref ip) = e.icon_path {
+                    let f = ip.rsplit_once(',').map(|(fp, _)| fp.trim()).unwrap_or(ip.trim());
+                    if let Some(stem) = Path::new(f).file_stem().and_then(|s| s.to_str()) {
+                        if let Some(&c) = ua_counts.get(&stem.to_ascii_lowercase()) {
+                            best = best.max(c);
+                        }
+                    }
                 }
                 if best > 0 {
                     usage_counts.push((e.id.clone(), best));
