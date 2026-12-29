@@ -1,0 +1,1705 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use std::env;
+use std::process::ExitCode;
+
+use ruststart::core::model::{
+    builtin_system_entries, deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource,
+    LaunchTarget,
+};
+use ruststart::core::search::{rank_entries, score_match, ViewTab};
+use ruststart::core::state::{load_app_cache, LauncherState};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn run_self_test() -> Result<String, String> {
+    if !is_junk_shortcut("Uninstall App") || is_junk_shortcut("RustDictate") {
+        return Err("junk shortcut filter failed".to_string());
+    }
+    let sample = vec![
+        AppEntry {
+            id: "a:1".into(),
+            name: "Windows Terminal".into(),
+            subtitle: "System".into(),
+            launch: LaunchTarget::Shortcut("wt.exe".into()),
+            source: EntrySource::StartMenuUser,
+        },
+        AppEntry {
+            id: "a:2".into(),
+            name: "windows terminal".into(),
+            subtitle: "Apps".into(),
+            launch: LaunchTarget::AppModelId("wt".into()),
+            source: EntrySource::AppsFolder,
+        },
+        AppEntry {
+            id: "a:3".into(),
+            name: "RustDictate".into(),
+            subtitle: "Rust Tools".into(),
+            launch: LaunchTarget::Shortcut("rustdictate.exe".into()),
+            source: EntrySource::RustTools,
+        },
+    ];
+    let dedup = deduplicate_entries(sample);
+    if dedup.len() != 2 {
+        return Err(format!("expected 2 deduped entries, got {}", dedup.len()));
+    }
+    let s_acronym = score_match("wt", "Windows Terminal", "System").unwrap_or(0);
+    let s_prefix = score_match("rust", "RustDictate", "Rust Tools").unwrap_or(0);
+    if s_acronym <= 0 || s_prefix <= s_acronym {
+        return Err("search score ordering failed".to_string());
+    }
+    let mut st = LauncherState::default();
+    st.toggle_pin("a:3");
+    st.record_launch("a:1", 100);
+    let ranked = rank_entries(&dedup, "", &st, ViewTab::Home);
+    if ranked.first().map(|r| dedup[r.index].id.as_str()) != Some("a:3") {
+        return Err("pinned entry did not sort first".to_string());
+    }
+    Ok(format!(
+        "self-test ok version={VERSION} dedup={} prefix_score={s_prefix} acronym_score={s_acronym}",
+        dedup.len()
+    ))
+}
+
+fn run_cli_search(query: &str) -> ExitCode {
+    let state = LauncherState::load_from_path(&LauncherState::default_state_path());
+    let mut entries = load_app_cache(&LauncherState::default_cache_path());
+    entries.extend(builtin_system_entries());
+    let dedup = deduplicate_entries(entries);
+    let ranked = rank_entries(&dedup, query, &state, ViewTab::Home);
+    for r in ranked.iter().take(10) {
+        let e = &dedup[r.index];
+        println!("{} | {} | score={}", e.name, e.subtitle, r.score);
+    }
+    ExitCode::SUCCESS
+}
+
+fn handle_cli_flags(args: &[String]) -> Option<ExitCode> {
+    let first = args.first().map(String::as_str)?;
+    match first {
+        "--version" | "-V" => {
+            println!("ruststart {VERSION}");
+            Some(ExitCode::SUCCESS)
+        }
+        "--help" | "-h" => {
+            println!(
+                "ruststart {VERSION}\n\n\
+                 Ultra-low-footprint Windows Start menu and instant app launcher.\n\n\
+                 Flags:\n\
+                   --version\n\
+                   --help\n\
+                   --doctor\n\
+                   --self-test\n\
+                   --search <query>"
+            );
+            Some(ExitCode::SUCCESS)
+        }
+        "--doctor" => {
+            let platform = if cfg!(windows) {
+                "windows"
+            } else {
+                "non-windows"
+            };
+            println!(
+                "ok version={VERSION} platform={platform} hook_free=true explorer_injection=false"
+            );
+            Some(ExitCode::SUCCESS)
+        }
+        "--self-test" => match run_self_test() {
+            Ok(msg) => {
+                println!("{msg}");
+                Some(ExitCode::SUCCESS)
+            }
+            Err(err) => {
+                eprintln!("ruststart self-test failed: {err}");
+                Some(ExitCode::from(1))
+            }
+        },
+        "--search" => {
+            let query = args.get(1).map(String::as_str).unwrap_or("");
+            Some(run_cli_search(query))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(code) = handle_cli_flags(&args) {
+        return code;
+    }
+    eprintln!("ruststart GUI runs on Windows. Use --self-test, --doctor, or --search on Linux.");
+    ExitCode::from(1)
+}
+
+#[cfg(windows)]
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(code) = handle_cli_flags(&args) {
+        return code;
+    }
+    win_app::run();
+    ExitCode::SUCCESS
+}
+
+#[cfg(windows)]
+mod win_app {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::env;
+    use std::fs;
+    use std::mem::size_of;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::ptr::{null, null_mut};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use ruststart::core::model::{
+        builtin_system_entries, deduplicate_entries, is_junk_shortcut, AppEntry, EntrySource,
+        LaunchTarget, SystemAction,
+    };
+    use ruststart::core::search::{rank_entries, RankedEntry, ViewTab};
+    use ruststart::core::state::{load_app_cache, save_app_cache, LauncherState};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT,
+        MAX_PATH, POINT, RECT, WPARAM,
+    };
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+        RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+        DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC,
+        HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    use windows_sys::Win32::System::Power::SetSuspendState;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_DWORD,
+    };
+    use windows_sys::Win32::System::Shutdown::LockWorkStation;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, CREATE_NO_WINDOW};
+    use windows_sys::Win32::UI::Controls::EM_SETMARGINS;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+        MOD_NOREPEAT, MOD_SHIFT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_NEXT, VK_PRIOR,
+        VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SHGetFileInfoW, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+        NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DispatchMessageW, DrawIconEx, FindWindowW, GetClientRect,
+        GetCursorPos, GetMessageW, GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+        TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, EN_CHANGE,
+        ES_AUTOHSCROLL, GWLP_WNDPROC, HICON, HWND_TOPMOST, IDC_ARROW, IDYES, MB_ICONWARNING,
+        MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SPI_GETWORKAREA, SW_HIDE,
+        SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+        WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+        WM_SETFONT, WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSEXW, WNDPROC, WS_CHILD,
+        WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    };
+
+    const EC_LEFTMARGIN: u32 = 1;
+    const EC_RIGHTMARGIN: u32 = 2;
+    const DWMWCP_ROUND: u32 = 2;
+
+    const TRAY_ID: u32 = 1;
+    const WM_TRAYICON: u32 = WM_APP + 1;
+    const WM_TOGGLE_SHOW: u32 = WM_APP + 2;
+    const WM_APPS_READY: u32 = WM_APP + 3;
+
+    const HK_OPEN: i32 = 1;
+
+    const IDM_OPEN: usize = 1001;
+    const IDM_POS_LEFT: usize = 1002;
+    const IDM_POS_CENTER: usize = 1003;
+    const IDM_REFRESH: usize = 1004;
+    const IDM_AUTOSTART: usize = 1005;
+    const IDM_OPEN_DIR: usize = 1006;
+    const IDM_EXIT: usize = 1007;
+
+    const IDM_ROW_LAUNCH: usize = 2001;
+    const IDM_ROW_PIN: usize = 2002;
+    const IDM_ROW_LOCATION: usize = 2003;
+
+    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const RUN_VALUE: &str = "RustStart";
+
+    const WIN_W_96: i32 = 540;
+    const WIN_H_96: i32 = 584;
+    const PAD_96: i32 = 14;
+    const SEARCH_H_96: i32 = 38;
+    const TABS_H_96: i32 = 28;
+    const ROW_H_96: i32 = 42;
+    const FOOTER_H_96: i32 = 42;
+
+    fn px(dpi: i32, v: i32) -> i32 {
+        (v * dpi + 48) / 96
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        let mut out: Vec<u16> = s.encode_utf16().collect();
+        out.push(0);
+        out
+    }
+
+    fn make_rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn in_rect(pt: POINT, rc: RECT) -> bool {
+        pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+    }
+
+    fn point_from_lparam(lp: LPARAM) -> POINT {
+        let u = lp as usize;
+        POINT {
+            x: (u & 0xFFFF) as u16 as i16 as i32,
+            y: ((u >> 16) & 0xFFFF) as u16 as i16 as i32,
+        }
+    }
+
+    fn now_unix() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn is_light_theme() -> bool {
+        unsafe {
+            let subkey =
+                to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+            let value = to_wide("AppsUseLightTheme");
+            let mut data: u32 = 0;
+            let mut size = size_of::<u32>() as u32;
+            let rc = RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut data as *mut u32).cast(),
+                &mut size,
+            );
+            rc == 0 && data != 0
+        }
+    }
+
+    unsafe fn is_autostart_enabled() -> bool {
+        let sub = to_wide(RUN_KEY);
+        let val = to_wide(RUN_VALUE);
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let mut ty: u32 = 0;
+        let mut sz: u32 = 0;
+        let ok = RegQueryValueExW(hkey, val.as_ptr(), null(), &mut ty, null_mut(), &mut sz) == 0;
+        RegCloseKey(hkey);
+        ok
+    }
+
+    unsafe fn set_autostart(enable: bool) {
+        let sub = to_wide(RUN_KEY);
+        let val = to_wide(RUN_VALUE);
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) != 0 {
+            return;
+        }
+        if enable {
+            let mut buf = [0u16; MAX_PATH as usize];
+            let len = GetModuleFileNameW(null_mut(), buf.as_mut_ptr(), buf.len() as u32) as usize;
+            if len > 0 {
+                let exe = String::from_utf16_lossy(&buf[..len]);
+                let quoted = to_wide(&format!("\"{exe}\""));
+                RegSetValueExW(
+                    hkey,
+                    val.as_ptr(),
+                    0,
+                    REG_SZ,
+                    quoted.as_ptr().cast::<u8>(),
+                    (quoted.len() * 2) as u32,
+                );
+            }
+        } else {
+            RegDeleteValueW(hkey, val.as_ptr());
+        }
+        RegCloseKey(hkey);
+    }
+
+    #[derive(Clone, Copy)]
+    struct Palette {
+        bg: u32,
+        surface: u32,
+        border: u32,
+        input_bg: u32,
+        row_hover: u32,
+        row_sel: u32,
+        text: u32,
+        muted: u32,
+        accent: u32,
+        pin_badge: u32,
+    }
+
+    const DARK_PAL: Palette = Palette {
+        bg: 0x0022_1C1A,
+        surface: 0x002B_2422,
+        border: 0x0046_3C39,
+        input_bg: 0x0033_2B29,
+        row_hover: 0x0036_2E2B,
+        row_sel: 0x0052_3926,
+        text: 0x00F5_EEF0,
+        muted: 0x00A8_9C9A,
+        accent: 0x00F8_BD38,
+        pin_badge: 0x00BF_D42D,
+    };
+
+    const LIGHT_PAL: Palette = Palette {
+        bg: 0x00F9_F7F6,
+        surface: 0x00FF_FFFF,
+        border: 0x00DC_D8D5,
+        input_bg: 0x00FF_FFFF,
+        row_hover: 0x00F1_ECE9,
+        row_sel: 0x00FC_EAD9,
+        text: 0x0022_1B18,
+        muted: 0x0075_6B66,
+        accent: 0x00C6_680A,
+        pin_badge: 0x008A_7A0F,
+    };
+
+    struct FooterBtn {
+        label: &'static str,
+        action: SystemAction,
+        rc: RECT,
+    }
+
+    struct AppRuntime {
+        hwnd: HWND,
+        edit_hwnd: HWND,
+        old_edit_proc: WNDPROC,
+        app_icon: HICON,
+        tray_added: bool,
+        dpi: i32,
+        light: bool,
+        br_input: HBRUSH,
+        font_search: HFONT,
+        font_title: HFONT,
+        font_sub: HFONT,
+        font_small: HFONT,
+        visible: bool,
+        suppress_blur: bool,
+        tab: ViewTab,
+        query: String,
+        entries: Vec<AppEntry>,
+        ranked: Vec<RankedEntry>,
+        selected: usize,
+        scroll: usize,
+        hover_row: Option<usize>,
+        hover_footer: Option<usize>,
+        state: LauncherState,
+        state_path: PathBuf,
+        cache_path: PathBuf,
+        icon_cache: HashMap<String, HICON>,
+        pending_entries: Arc<Mutex<Option<Vec<AppEntry>>>>,
+    }
+
+    thread_local! {
+        static APP: RefCell<Option<AppRuntime>> = const { RefCell::new(None) };
+    }
+
+    fn with_app<R>(f: impl FnOnce(&mut AppRuntime) -> R) -> Option<R> {
+        APP.with(|cell| {
+            let mut b = cell.try_borrow_mut().ok()?;
+            b.as_mut().map(f)
+        })
+    }
+
+    fn scan_shortcuts_dir(
+        dir: &Path,
+        root_label: &str,
+        source: EntrySource,
+        out: &mut Vec<AppEntry>,
+    ) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for item in rd.flatten() {
+            let path = item.path();
+            if path.is_dir() {
+                let folder = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(root_label);
+                scan_shortcuts_dir(&path, folder, source, out);
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext != "lnk" && ext != "url" && !(source == EntrySource::RustTools && ext == "exe") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_junk_shortcut(stem) {
+                continue;
+            }
+            let full = path.to_string_lossy().to_string();
+            out.push(AppEntry {
+                id: format!("lnk:{}", full.to_ascii_lowercase()),
+                name: stem.trim().to_string(),
+                subtitle: root_label.to_string(),
+                launch: LaunchTarget::Shortcut(full),
+                source,
+            });
+        }
+    }
+
+    fn scan_start_apps_powershell() -> Vec<AppEntry> {
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        let Ok(out) = output else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+            return Vec::new();
+        };
+        let list = match val {
+            serde_json::Value::Array(arr) => arr,
+            obj @ serde_json::Value::Object(_) => vec![obj],
+            _ => Vec::new(),
+        };
+        let mut entries = Vec::with_capacity(list.len());
+        for item in list {
+            let name = item
+                .get("Name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let app_id = item
+                .get("AppID")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if name.is_empty() || app_id.is_empty() || is_junk_shortcut(name) {
+                continue;
+            }
+            entries.push(AppEntry {
+                id: format!("aumid:{}", app_id.to_ascii_lowercase()),
+                name: name.to_string(),
+                subtitle: "App".to_string(),
+                launch: LaunchTarget::AppModelId(app_id.to_string()),
+                source: EntrySource::AppsFolder,
+            });
+        }
+        entries
+    }
+
+    fn scan_fast_local_entries() -> Vec<AppEntry> {
+        let mut entries = builtin_system_entries();
+        if let Ok(local_app) = env::var("LOCALAPPDATA") {
+            let rust_tools = PathBuf::from(&local_app).join("Programs").join("rust-tools");
+            scan_shortcuts_dir(&rust_tools, "Rust Tools", EntrySource::RustTools, &mut entries);
+        }
+        if let Ok(appdata) = env::var("APPDATA") {
+            let user_sm = PathBuf::from(&appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs");
+            scan_shortcuts_dir(&user_sm, "Start Menu", EntrySource::StartMenuUser, &mut entries);
+        }
+        if let Ok(progdata) = env::var("PROGRAMDATA") {
+            let common_sm = PathBuf::from(&progdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs");
+            scan_shortcuts_dir(
+                &common_sm,
+                "All Programs",
+                EntrySource::StartMenuCommon,
+                &mut entries,
+            );
+        }
+        deduplicate_entries(entries)
+    }
+
+    fn spawn_full_index_refresh(
+        hwnd: HWND,
+        pending: Arc<Mutex<Option<Vec<AppEntry>>>>,
+        cache_path: PathBuf,
+    ) {
+        let hwnd_addr = hwnd as usize;
+        thread::spawn(move || {
+            let mut entries = scan_fast_local_entries();
+            entries.extend(scan_start_apps_powershell());
+            let dedup = deduplicate_entries(entries);
+            let _ = save_app_cache(&cache_path, &dedup);
+            if let Ok(mut guard) = pending.lock() {
+                *guard = Some(dedup);
+            }
+            unsafe {
+                PostMessageW(hwnd_addr as HWND, WM_APPS_READY, 0, 0);
+            }
+        });
+    }
+
+    fn mk_font(dpi: i32, pt: i32, weight: i32) -> HFONT {
+        let face = to_wide("Segoe UI");
+        unsafe {
+            CreateFontW(
+                -px(dpi, pt),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                DEFAULT_PITCH as u32,
+                face.as_ptr(),
+            )
+        }
+    }
+
+    impl AppRuntime {
+        fn pal(&self) -> Palette {
+            if self.light {
+                LIGHT_PAL
+            } else {
+                DARK_PAL
+            }
+        }
+
+        fn update_theme_resources(&mut self) {
+            self.light = is_light_theme();
+            unsafe {
+                if !self.br_input.is_null() {
+                    DeleteObject(self.br_input);
+                }
+                self.br_input = CreateSolidBrush(self.pal().input_bg);
+                let dark_val: i32 = if self.light { 0 } else { 1 };
+                DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                    (&dark_val as *const i32).cast(),
+                    size_of::<i32>() as u32,
+                );
+                let corner: u32 = DWMWCP_ROUND;
+                DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    (&corner as *const u32).cast(),
+                    size_of::<u32>() as u32,
+                );
+            }
+        }
+
+        fn win_w(&self) -> i32 {
+            px(self.dpi, WIN_W_96)
+        }
+
+        fn win_h(&self) -> i32 {
+            px(self.dpi, WIN_H_96)
+        }
+
+        fn list_top(&self) -> i32 {
+            px(self.dpi, PAD_96 + SEARCH_H_96 + 8 + TABS_H_96 + 6)
+        }
+
+        fn list_bottom(&self) -> i32 {
+            self.win_h() - px(self.dpi, FOOTER_H_96 + 10)
+        }
+
+        fn row_h(&self) -> i32 {
+            px(self.dpi, ROW_H_96)
+        }
+
+        fn visible_rows(&self) -> usize {
+            ((self.list_bottom() - self.list_top()) / self.row_h().max(1)).max(1) as usize
+        }
+
+        fn tab_rects(&self) -> (RECT, RECT) {
+            let top = px(self.dpi, PAD_96 + SEARCH_H_96 + 8);
+            let h = px(self.dpi, TABS_H_96);
+            let pad = px(self.dpi, PAD_96);
+            let w1 = px(self.dpi, 78);
+            let w2 = px(self.dpi, 88);
+            (
+                make_rect(pad, top, pad + w1, top + h),
+                make_rect(pad + w1 + px(self.dpi, 6), top, pad + w1 + px(self.dpi, 6) + w2, top + h),
+            )
+        }
+
+        fn footer_buttons(&self) -> Vec<FooterBtn> {
+            let items: [(&'static str, SystemAction); 6] = [
+                ("Settings", SystemAction::Settings),
+                ("Files", SystemAction::Explorer),
+                ("Lock", SystemAction::Lock),
+                ("Sleep", SystemAction::Sleep),
+                ("Restart", SystemAction::Restart),
+                ("Shut Down", SystemAction::Shutdown),
+            ];
+            let pad = px(self.dpi, PAD_96);
+            let gap = px(self.dpi, 6);
+            let top = self.win_h() - px(self.dpi, FOOTER_H_96 + 2);
+            let bot = self.win_h() - px(self.dpi, 10);
+            let total_w = self.win_w() - pad * 2 - gap * (items.len() as i32 - 1);
+            let btn_w = total_w / items.len() as i32;
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, (label, action))| {
+                    let x = pad + (i as i32) * (btn_w + gap);
+                    FooterBtn {
+                        label,
+                        action,
+                        rc: make_rect(x, top, x + btn_w, bot),
+                    }
+                })
+                .collect()
+        }
+
+        fn rebuild_ranked(&mut self) {
+            self.ranked = rank_entries(&self.entries, &self.query, &self.state, self.tab);
+            if self.ranked.is_empty() {
+                self.selected = 0;
+                self.scroll = 0;
+            } else {
+                self.selected = self.selected.min(self.ranked.len() - 1);
+                self.ensure_selected_visible();
+            }
+        }
+
+        fn ensure_selected_visible(&mut self) {
+            let vis = self.visible_rows();
+            if self.selected < self.scroll {
+                self.scroll = self.selected;
+            } else if self.selected >= self.scroll + vis {
+                self.scroll = self.selected + 1 - vis;
+            }
+            let max_scroll = self.ranked.len().saturating_sub(vis);
+            self.scroll = self.scroll.min(max_scroll);
+        }
+
+        fn get_entry_icon(&mut self, entry: &AppEntry) -> HICON {
+            if let Some(&h) = self.icon_cache.get(&entry.id) {
+                return h;
+            }
+            let mut hicon: HICON = null_mut();
+            if let LaunchTarget::Shortcut(ref path) = entry.launch {
+                let wide = to_wide(path);
+                unsafe {
+                    let mut sfi: SHFILEINFOW = std::mem::zeroed();
+                    let ok = SHGetFileInfoW(
+                        wide.as_ptr(),
+                        0,
+                        &mut sfi,
+                        size_of::<SHFILEINFOW>() as u32,
+                        SHGFI_ICON | SHGFI_SMALLICON,
+                    );
+                    if ok != 0 && !sfi.hIcon.is_null() {
+                        hicon = sfi.hIcon;
+                    }
+                }
+            }
+            self.icon_cache.insert(entry.id.clone(), hicon);
+            hicon
+        }
+
+        fn invalidate(&self) {
+            if !self.hwnd.is_null() {
+                unsafe {
+                    InvalidateRect(self.hwnd, null(), 0);
+                }
+            }
+        }
+
+        fn position_window(&self) {
+            unsafe {
+                let mut work: RECT = std::mem::zeroed();
+                SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    (&mut work as *mut RECT).cast(),
+                    0,
+                );
+                let w = self.win_w();
+                let h = self.win_h();
+                let margin = px(self.dpi, 12);
+                let (x, y) = if self.state.position == "center" {
+                    (
+                        work.left + (work.right - work.left - w) / 2,
+                        work.top + (work.bottom - work.top - h) / 2,
+                    )
+                } else {
+                    (work.left + margin, (work.bottom - h - margin).max(work.top + margin))
+                };
+                SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, 0);
+            }
+        }
+
+        fn show_launcher(&mut self) {
+            self.update_theme_resources();
+            self.query.clear();
+            self.selected = 0;
+            self.scroll = 0;
+            self.hover_row = None;
+            self.hover_footer = None;
+            self.rebuild_ranked();
+            unsafe {
+                let empty = to_wide("");
+                SetWindowTextW(self.edit_hwnd, empty.as_ptr());
+                self.position_window();
+                ShowWindow(self.hwnd, SW_SHOW);
+                SetForegroundWindow(self.hwnd);
+                SetFocus(self.edit_hwnd);
+            }
+            self.visible = true;
+            self.invalidate();
+        }
+
+        fn hide_launcher(&mut self) {
+            if !self.visible {
+                return;
+            }
+            self.visible = false;
+            unsafe {
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+
+        fn toggle_launcher(&mut self) {
+            if self.visible {
+                self.hide_launcher();
+            } else {
+                self.show_launcher();
+            }
+        }
+
+        fn launch_selected(&mut self) {
+            let Some(ranked) = self.ranked.get(self.selected) else {
+                return;
+            };
+            let entry = self.entries[ranked.index].clone();
+            self.launch_entry(&entry);
+        }
+
+        fn launch_entry(&mut self, entry: &AppEntry) {
+            self.state.record_launch(&entry.id, now_unix());
+            let _ = self.state.save_atomic(&self.state_path);
+            self.hide_launcher();
+            execute_launch_target(self.hwnd, &entry.launch);
+        }
+
+        fn toggle_pin_at(&mut self, ranked_idx: usize) {
+            let Some(r) = self.ranked.get(ranked_idx) else {
+                return;
+            };
+            let id = self.entries[r.index].id.clone();
+            self.state.toggle_pin(&id);
+            let _ = self.state.save_atomic(&self.state_path);
+            self.rebuild_ranked();
+            self.invalidate();
+        }
+
+        fn hit_row(&self, pt: POINT) -> Option<usize> {
+            let pad = px(self.dpi, PAD_96);
+            if pt.x < pad || pt.x > self.win_w() - pad {
+                return None;
+            }
+            let top = self.list_top();
+            if pt.y < top || pt.y >= self.list_bottom() {
+                return None;
+            }
+            let row = ((pt.y - top) / self.row_h().max(1)) as usize;
+            let idx = self.scroll + row;
+            if idx < self.ranked.len() {
+                Some(idx)
+            } else {
+                None
+            }
+        }
+
+        fn add_tray(&mut self) {
+            unsafe {
+                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = self.hwnd;
+                nid.uID = TRAY_ID;
+                nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+                nid.uCallbackMessage = WM_TRAYICON;
+                nid.hIcon = self.app_icon;
+                let tip = to_wide("RustStart (Alt+Space)");
+                let copy_len = tip.len().min(nid.szTip.len() - 1);
+                nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+                Shell_NotifyIconW(NIM_ADD, &nid);
+                self.tray_added = true;
+            }
+        }
+
+        fn remove_tray(&mut self) {
+            if !self.tray_added {
+                return;
+            }
+            unsafe {
+                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = self.hwnd;
+                nid.uID = TRAY_ID;
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            self.tray_added = false;
+        }
+    }
+
+    fn execute_system_action(hwnd: HWND, action: SystemAction) {
+        unsafe {
+            match action {
+                SystemAction::Settings => {
+                    let verb = to_wide("open");
+                    let uri = to_wide("ms-settings:");
+                    ShellExecuteW(null_mut(), verb.as_ptr(), uri.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                }
+                SystemAction::Explorer => {
+                    let verb = to_wide("open");
+                    let exe = to_wide("explorer.exe");
+                    ShellExecuteW(null_mut(), verb.as_ptr(), exe.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                }
+                SystemAction::TaskManager => {
+                    let verb = to_wide("open");
+                    let exe = to_wide("taskmgr.exe");
+                    ShellExecuteW(null_mut(), verb.as_ptr(), exe.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                }
+                SystemAction::Terminal => {
+                    let verb = to_wide("open");
+                    let exe = to_wide("wt.exe");
+                    ShellExecuteW(null_mut(), verb.as_ptr(), exe.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                }
+                SystemAction::Lock => {
+                    LockWorkStation();
+                }
+                SystemAction::Sleep => {
+                    SetSuspendState(0, 0, 0);
+                }
+                SystemAction::Restart => {
+                    let msg = to_wide("Restart Windows now?");
+                    let cap = to_wide("RustStart");
+                    if MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES {
+                        let verb = to_wide("open");
+                        let exe = to_wide("shutdown.exe");
+                        let args = to_wide("/r /t 0");
+                        ShellExecuteW(null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), null(), SW_HIDE);
+                    }
+                }
+                SystemAction::Shutdown => {
+                    let msg = to_wide("Shut down Windows now?");
+                    let cap = to_wide("RustStart");
+                    if MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES {
+                        let verb = to_wide("open");
+                        let exe = to_wide("shutdown.exe");
+                        let args = to_wide("/s /t 0");
+                        ShellExecuteW(null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), null(), SW_HIDE);
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_launch_target(hwnd: HWND, target: &LaunchTarget) {
+        unsafe {
+            match target {
+                LaunchTarget::Shortcut(path) => {
+                    let verb = to_wide("open");
+                    let file = to_wide(path);
+                    ShellExecuteW(
+                        null_mut(),
+                        verb.as_ptr(),
+                        file.as_ptr(),
+                        null(),
+                        null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                LaunchTarget::AppModelId(aumid) => {
+                    let verb = to_wide("open");
+                    let exe = to_wide("explorer.exe");
+                    let args = to_wide(&format!("shell:AppsFolder\\{aumid}"));
+                    ShellExecuteW(
+                        null_mut(),
+                        verb.as_ptr(),
+                        exe.as_ptr(),
+                        args.as_ptr(),
+                        null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                LaunchTarget::SystemAction(act) => execute_system_action(hwnd, *act),
+            }
+        }
+    }
+
+    unsafe fn draw_launcher(app: &mut AppRuntime, hdc: HDC, rc: RECT) {
+        let pal = app.pal();
+        let bg_br = CreateSolidBrush(pal.bg);
+        FillRect(hdc, &rc, bg_br);
+        DeleteObject(bg_br);
+
+        // Outer border
+        let border_pen = CreatePen(PS_SOLID as i32, 1, pal.border);
+        let old_pen = SelectObject(hdc, border_pen);
+        let surface_br = CreateSolidBrush(pal.input_bg);
+        let old_br = SelectObject(hdc, surface_br);
+
+        // Search box frame
+        let pad = px(app.dpi, PAD_96);
+        let sh = px(app.dpi, SEARCH_H_96);
+        let radius = px(app.dpi, 8);
+        RoundRect(hdc, pad, pad, rc.right - pad, pad + sh, radius, radius);
+
+        SelectObject(hdc, old_br);
+        DeleteObject(surface_br);
+
+        SetBkMode(hdc, TRANSPARENT as i32);
+
+        // Tabs row
+        let (rc_home, rc_all) = app.tab_rects();
+        let old_font = SelectObject(hdc, app.font_small);
+        for (tab_id, label, trc) in [
+            (ViewTab::Home, "Home", rc_home),
+            (ViewTab::AllApps, "All Apps", rc_all),
+        ] {
+            let active = app.tab == tab_id && app.query.trim().is_empty();
+            let fill = if active { pal.row_sel } else { pal.surface };
+            let b = CreateSolidBrush(fill);
+            let prev_b = SelectObject(hdc, b);
+            RoundRect(hdc, trc.left, trc.top, trc.right, trc.bottom, px(app.dpi, 6), px(app.dpi, 6));
+            SelectObject(hdc, prev_b);
+            DeleteObject(b);
+            SetTextColor(hdc, if active { pal.accent } else { pal.muted });
+            let mut txt = to_wide(label);
+            let mut r = trc;
+            DrawTextW(hdc, txt.as_mut_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | 1);
+        }
+
+        // Right-aligned status count
+        let count_str = format!("{} apps · Ctrl+P pin · F5 refresh", app.ranked.len());
+        let mut count_w = to_wide(&count_str);
+        let mut rc_cnt = make_rect(rc_all.right + px(app.dpi, 8), rc_home.top, rc.right - pad, rc_home.bottom);
+        SetTextColor(hdc, pal.muted);
+        DrawTextW(
+            hdc,
+            count_w.as_mut_ptr(),
+            -1,
+            &mut rc_cnt,
+            DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+
+        // App rows
+        let list_top = app.list_top();
+        let row_h = app.row_h();
+        let vis = app.visible_rows();
+        let icon_sz = px(app.dpi, 20);
+
+        if app.ranked.is_empty() {
+            SelectObject(hdc, app.font_title);
+            SetTextColor(hdc, pal.muted);
+            let mut empty_w = to_wide("No matching apps. Press F5 to refresh index.");
+            let mut r = make_rect(pad + px(app.dpi, 8), list_top + px(app.dpi, 12), rc.right - pad, list_top + px(app.dpi, 48));
+            DrawTextW(hdc, empty_w.as_mut_ptr(), -1, &mut r, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX);
+        } else {
+            let end = (app.scroll + vis).min(app.ranked.len());
+            for row_i in app.scroll..end {
+                let visual_i = (row_i - app.scroll) as i32;
+                let y = list_top + visual_i * row_h;
+                let row_rc = make_rect(pad, y + 2, rc.right - pad, y + row_h - 2);
+                let is_sel = row_i == app.selected;
+                let is_hov = app.hover_row == Some(row_i);
+
+                if is_sel || is_hov {
+                    let fill = if is_sel { pal.row_sel } else { pal.row_hover };
+                    let br = CreateSolidBrush(fill);
+                    let p = CreatePen(PS_SOLID as i32, 1, if is_sel { pal.accent } else { fill });
+                    let pb = SelectObject(hdc, br);
+                    let pp = SelectObject(hdc, p);
+                    RoundRect(hdc, row_rc.left, row_rc.top, row_rc.right, row_rc.bottom, px(app.dpi, 7), px(app.dpi, 7));
+                    SelectObject(hdc, pb);
+                    SelectObject(hdc, pp);
+                    DeleteObject(br);
+                    DeleteObject(p);
+                }
+
+                let ranked_item = app.ranked[row_i].clone();
+                let entry = app.entries[ranked_item.index].clone();
+                let icon = app.get_entry_icon(&entry);
+                let ix = row_rc.left + px(app.dpi, 10);
+                let iy = row_rc.top + (row_rc.bottom - row_rc.top - icon_sz) / 2;
+                if !icon.is_null() {
+                    DrawIconEx(hdc, ix, iy, icon, icon_sz, icon_sz, 0, null_mut(), DI_NORMAL);
+                } else {
+                    let dot_br = CreateSolidBrush(pal.accent);
+                    let pb = SelectObject(hdc, dot_br);
+                    RoundRect(
+                        hdc,
+                        ix + 2,
+                        iy + 2,
+                        ix + icon_sz - 2,
+                        iy + icon_sz - 2,
+                        px(app.dpi, 5),
+                        px(app.dpi, 5),
+                    );
+                    SelectObject(hdc, pb);
+                    DeleteObject(dot_br);
+                }
+
+                let text_left = ix + icon_sz + px(app.dpi, 10);
+                let right_pad = if ranked_item.is_pinned {
+                    px(app.dpi, 54)
+                } else {
+                    px(app.dpi, 12)
+                };
+
+                SelectObject(hdc, app.font_title);
+                SetTextColor(hdc, pal.text);
+                let mut name_w = to_wide(&entry.name);
+                let mut r_name = make_rect(text_left, row_rc.top + px(app.dpi, 3), row_rc.right - right_pad, row_rc.top + px(app.dpi, 22));
+                DrawTextW(hdc, name_w.as_mut_ptr(), -1, &mut r_name, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                SelectObject(hdc, app.font_sub);
+                SetTextColor(hdc, pal.muted);
+                let mut sub_w = to_wide(&entry.subtitle);
+                let mut r_sub = make_rect(text_left, row_rc.top + px(app.dpi, 21), row_rc.right - right_pad, row_rc.bottom - px(app.dpi, 2));
+                DrawTextW(hdc, sub_w.as_mut_ptr(), -1, &mut r_sub, DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                if ranked_item.is_pinned {
+                    SelectObject(hdc, app.font_small);
+                    SetTextColor(hdc, pal.pin_badge);
+                    let mut pin_w = to_wide("PIN");
+                    let mut r_pin = make_rect(row_rc.right - px(app.dpi, 46), row_rc.top, row_rc.right - px(app.dpi, 10), row_rc.bottom);
+                    DrawTextW(hdc, pin_w.as_mut_ptr(), -1, &mut r_pin, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+                }
+            }
+        }
+
+        // Footer bar buttons
+        let buttons = app.footer_buttons();
+        SelectObject(hdc, app.font_small);
+        for (idx, btn) in buttons.iter().enumerate() {
+            let hov = app.hover_footer == Some(idx);
+            let br = CreateSolidBrush(if hov { pal.row_hover } else { pal.surface });
+            let pb = SelectObject(hdc, br);
+            RoundRect(hdc, btn.rc.left, btn.rc.top, btn.rc.right, btn.rc.bottom, px(app.dpi, 6), px(app.dpi, 6));
+            SelectObject(hdc, pb);
+            DeleteObject(br);
+            SetTextColor(hdc, if hov { pal.accent } else { pal.text });
+            let mut lbl = to_wide(btn.label);
+            let mut r = btn.rc;
+            DrawTextW(hdc, lbl.as_mut_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | 1);
+        }
+
+        SelectObject(hdc, old_font);
+        SelectObject(hdc, old_pen);
+        DeleteObject(border_pen);
+    }
+
+    unsafe fn show_tray_menu(hwnd: HWND) {
+        let Some((pos_left, auto)) = with_app(|a| (a.state.position != "center", is_autostart_enabled())) else {
+            return;
+        };
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let hdr = to_wide(&format!("RustStart v{VERSION}"));
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let open_w = to_wide("Open Launcher (Alt+Space)");
+        AppendMenuW(menu, MF_STRING, IDM_OPEN, open_w.as_ptr());
+        let ref_w = to_wide("Refresh App Index (F5)");
+        AppendMenuW(menu, MF_STRING, IDM_REFRESH, ref_w.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let pl_w = to_wide("Position: Bottom Left");
+        AppendMenuW(menu, MF_STRING | if pos_left { MF_CHECKED } else { 0 }, IDM_POS_LEFT, pl_w.as_ptr());
+        let pc_w = to_wide("Position: Center");
+        AppendMenuW(menu, MF_STRING | if !pos_left { MF_CHECKED } else { 0 }, IDM_POS_CENTER, pc_w.as_ptr());
+        let au_w = to_wide("Start on Boot");
+        AppendMenuW(menu, MF_STRING | if auto { MF_CHECKED } else { 0 }, IDM_AUTOSTART, au_w.as_ptr());
+        let dir_w = to_wide("Open Config Folder");
+        AppendMenuW(menu, MF_STRING, IDM_OPEN_DIR, dir_w.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let ex_w = to_wide("Exit");
+        AppendMenuW(menu, MF_STRING, IDM_EXIT, ex_w.as_ptr());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | 0x0100, pt.x, pt.y, 0, hwnd, null()) as usize;
+        DestroyMenu(menu);
+
+        match cmd {
+            IDM_OPEN => {
+                with_app(|a| a.show_launcher());
+            }
+            IDM_REFRESH => {
+                with_app(|a| {
+                    spawn_full_index_refresh(a.hwnd, Arc::clone(&a.pending_entries), a.cache_path.clone());
+                });
+            }
+            IDM_POS_LEFT => {
+                with_app(|a| {
+                    a.state.position = "left".to_string();
+                    let _ = a.state.save_atomic(&a.state_path);
+                });
+            }
+            IDM_POS_CENTER => {
+                with_app(|a| {
+                    a.state.position = "center".to_string();
+                    let _ = a.state.save_atomic(&a.state_path);
+                });
+            }
+            IDM_AUTOSTART => set_autostart(!is_autostart_enabled()),
+            IDM_OPEN_DIR => {
+                let dir = LauncherState::default_dir();
+                let _ = fs::create_dir_all(&dir);
+                let verb = to_wide("open");
+                let p = to_wide(&dir.to_string_lossy());
+                ShellExecuteW(null_mut(), verb.as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL);
+            }
+            IDM_EXIT => {
+                PostMessageW(hwnd, WM_DESTROY, 0, 0);
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn show_row_context_menu(hwnd: HWND, row_idx: usize) {
+        let Some((pinned, shortcut_path)) = with_app(|a| {
+            let r = a.ranked.get(row_idx)?;
+            let e = &a.entries[r.index];
+            let p = match &e.launch {
+                LaunchTarget::Shortcut(s) => Some(s.clone()),
+                _ => None,
+            };
+            Some((r.is_pinned, p))
+        })
+        .flatten() else {
+            return;
+        };
+
+        with_app(|a| a.suppress_blur = true);
+        let menu = CreatePopupMenu();
+        if !menu.is_null() {
+            let l1 = to_wide("Open");
+            AppendMenuW(menu, MF_STRING, IDM_ROW_LAUNCH, l1.as_ptr());
+            let l2 = to_wide(if pinned { "Unpin from Top" } else { "Pin to Top (Ctrl+P)" });
+            AppendMenuW(menu, MF_STRING, IDM_ROW_PIN, l2.as_ptr());
+            if shortcut_path.is_some() {
+                let l3 = to_wide("Open File Location");
+                AppendMenuW(menu, MF_STRING, IDM_ROW_LOCATION, l3.as_ptr());
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | 0x0100, pt.x, pt.y, 0, hwnd, null()) as usize;
+            DestroyMenu(menu);
+            match cmd {
+                IDM_ROW_LAUNCH => {
+                    with_app(|a| {
+                        a.selected = row_idx;
+                        a.launch_selected();
+                    });
+                }
+                IDM_ROW_PIN => {
+                    with_app(|a| a.toggle_pin_at(row_idx));
+                }
+                IDM_ROW_LOCATION => {
+                    if let Some(p) = shortcut_path {
+                        with_app(|a| a.hide_launcher());
+                        let verb = to_wide("open");
+                        let exe = to_wide("explorer.exe");
+                        let args = to_wide(&format!("/select,\"{p}\""));
+                        ShellExecuteW(null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
+                    }
+                }
+                _ => {}
+            }
+        }
+        with_app(|a| a.suppress_blur = false);
+    }
+
+    unsafe extern "system" fn edit_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_KEYDOWN {
+            let vk = wp as u16;
+            let ctrl = (GetKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0;
+            if vk == VK_ESCAPE {
+                with_app(|a| a.hide_launcher());
+                return 0;
+            }
+            if vk == VK_RETURN {
+                with_app(|a| a.launch_selected());
+                return 0;
+            }
+            if vk == VK_DOWN || vk == VK_UP || vk == VK_PRIOR || vk == VK_NEXT {
+                with_app(|a| {
+                    if a.ranked.is_empty() {
+                        return;
+                    }
+                    let vis = a.visible_rows();
+                    match vk {
+                        x if x == VK_DOWN => a.selected = (a.selected + 1).min(a.ranked.len() - 1),
+                        x if x == VK_UP => a.selected = a.selected.saturating_sub(1),
+                        x if x == VK_NEXT => a.selected = (a.selected + vis).min(a.ranked.len() - 1),
+                        _ => a.selected = a.selected.saturating_sub(vis),
+                    }
+                    a.ensure_selected_visible();
+                    a.invalidate();
+                });
+                return 0;
+            }
+            if vk == VK_TAB {
+                with_app(|a| {
+                    a.tab = match a.tab {
+                        ViewTab::Home => ViewTab::AllApps,
+                        ViewTab::AllApps => ViewTab::Home,
+                    };
+                    a.selected = 0;
+                    a.scroll = 0;
+                    a.rebuild_ranked();
+                    a.invalidate();
+                });
+                return 0;
+            }
+            if ctrl && (vk == b'P' as u16) {
+                with_app(|a| {
+                    let sel = a.selected;
+                    a.toggle_pin_at(sel);
+                });
+                return 0;
+            }
+            if vk == VK_F5 {
+                with_app(|a| {
+                    spawn_full_index_refresh(a.hwnd, Arc::clone(&a.pending_entries), a.cache_path.clone());
+                });
+                return 0;
+            }
+        }
+        let prev = with_app(|a| a.old_edit_proc).flatten();
+        if let Some(proc_fn) = prev {
+            CallWindowProcW(Some(proc_fn), hwnd, msg, wp, lp)
+        } else {
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_TRAYICON => {
+                let ev = (lp as usize & 0xFFFF) as u32;
+                if ev == WM_LBUTTONUP {
+                    with_app(|a| a.toggle_launcher());
+                } else if ev == WM_RBUTTONUP {
+                    show_tray_menu(hwnd);
+                }
+                return 0;
+            }
+            WM_TOGGLE_SHOW => {
+                with_app(|a| a.toggle_launcher());
+                return 0;
+            }
+            WM_HOTKEY if wp as i32 == HK_OPEN => {
+                with_app(|a| a.toggle_launcher());
+                return 0;
+            }
+            WM_APPS_READY => {
+                with_app(|a| {
+                    let next = a.pending_entries.lock().ok().and_then(|mut g| g.take());
+                    if let Some(list) = next {
+                        a.entries = list;
+                        a.rebuild_ranked();
+                        a.invalidate();
+                    }
+                });
+                return 0;
+            }
+            WM_ACTIVATE => {
+                if (wp & 0xFFFF) as u32 == WA_INACTIVE {
+                    with_app(|a| {
+                        if !a.suppress_blur {
+                            a.hide_launcher();
+                        }
+                    });
+                }
+                return 0;
+            }
+            WM_COMMAND => {
+                let code = ((wp >> 16) & 0xFFFF) as u32;
+                if code == EN_CHANGE {
+                    with_app(|a| {
+                        let mut buf = [0u16; 256];
+                        let len = GetWindowTextW(a.edit_hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize;
+                        a.query = String::from_utf16_lossy(&buf[..len]);
+                        a.selected = 0;
+                        a.scroll = 0;
+                        a.rebuild_ranked();
+                        a.invalidate();
+                    });
+                    return 0;
+                }
+            }
+            WM_CTLCOLOREDIT => {
+                return with_app(|a| {
+                    let hdc = wp as HDC;
+                    SetTextColor(hdc, a.pal().text);
+                    SetBkColor(hdc, a.pal().input_bg);
+                    a.br_input as isize
+                })
+                .unwrap_or(0);
+            }
+            WM_MOUSEMOVE => {
+                let pt = point_from_lparam(lp);
+                with_app(|a| {
+                    let hr = a.hit_row(pt);
+                    let hf = a.footer_buttons().iter().position(|b| in_rect(pt, b.rc));
+                    if hr != a.hover_row || hf != a.hover_footer {
+                        a.hover_row = hr;
+                        a.hover_footer = hf;
+                        if let Some(r) = hr {
+                            a.selected = r;
+                        }
+                        a.invalidate();
+                    }
+                });
+                return 0;
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp >> 16) & 0xFFFF) as u16 as i16;
+                with_app(|a| {
+                    let vis = a.visible_rows();
+                    let max_scroll = a.ranked.len().saturating_sub(vis);
+                    if delta > 0 {
+                        a.scroll = a.scroll.saturating_sub(3);
+                    } else {
+                        a.scroll = (a.scroll + 3).min(max_scroll);
+                    }
+                    a.invalidate();
+                });
+                return 0;
+            }
+            WM_LBUTTONDOWN => {
+                let pt = point_from_lparam(lp);
+                let footer_act = with_app(|a| {
+                    let (rc_home, rc_all) = a.tab_rects();
+                    if in_rect(pt, rc_home) {
+                        a.tab = ViewTab::Home;
+                        a.selected = 0;
+                        a.scroll = 0;
+                        a.rebuild_ranked();
+                        a.invalidate();
+                        return None;
+                    }
+                    if in_rect(pt, rc_all) {
+                        a.tab = ViewTab::AllApps;
+                        a.selected = 0;
+                        a.scroll = 0;
+                        a.rebuild_ranked();
+                        a.invalidate();
+                        return None;
+                    }
+                    if let Some(row) = a.hit_row(pt) {
+                        a.selected = row;
+                        a.launch_selected();
+                        return None;
+                    }
+                    for btn in a.footer_buttons() {
+                        if in_rect(pt, btn.rc) {
+                            a.hide_launcher();
+                            return Some(btn.action);
+                        }
+                    }
+                    None
+                })
+                .flatten();
+                if let Some(act) = footer_act {
+                    execute_system_action(hwnd, act);
+                }
+                return 0;
+            }
+            WM_RBUTTONUP => {
+                let pt = point_from_lparam(lp);
+                if let Some(row) = with_app(|a| a.hit_row(pt)).flatten() {
+                    show_row_context_menu(hwnd, row);
+                }
+                return 0;
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                with_app(|a| {
+                    a.update_theme_resources();
+                    a.invalidate();
+                });
+                return 0;
+            }
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let mem = CreateCompatibleDC(hdc);
+                let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+                let old = SelectObject(mem, bmp);
+                with_app(|a| draw_launcher(a, mem, rc));
+                BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            WM_DESTROY => {
+                with_app(|a| {
+                    a.remove_tray();
+                    for (_, h) in a.icon_cache.drain() {
+                        if !h.is_null() {
+                            DestroyIcon(h);
+                        }
+                    }
+                    if !a.br_input.is_null() {
+                        DeleteObject(a.br_input);
+                    }
+                    DeleteObject(a.font_search);
+                    DeleteObject(a.font_title);
+                    DeleteObject(a.font_sub);
+                    DeleteObject(a.font_small);
+                });
+                PostQuitMessage(0);
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+
+    pub fn run() {
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(null());
+            let cls = to_wide("RustStartLauncherWindow");
+            let mutex_name = to_wide("Global\\ruststart_single_instance");
+            let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let existing = FindWindowW(cls.as_ptr(), null());
+                if !existing.is_null() {
+                    PostMessageW(existing, WM_TOGGLE_SHOW, 0, 0);
+                }
+                if !mutex.is_null() {
+                    CloseHandle(mutex);
+                }
+                return;
+            }
+
+            let dpi = (GetDpiForSystem() as i32).max(96);
+            let app_icon = LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: app_icon,
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: cls.as_ptr(),
+                hIconSm: app_icon,
+            };
+            if RegisterClassExW(&wc) == 0 {
+                return;
+            }
+
+            let title = to_wide("RustStart");
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                cls.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                px(dpi, WIN_W_96),
+                px(dpi, WIN_H_96),
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+
+            let edit_cls = to_wide("EDIT");
+            let pad = px(dpi, PAD_96);
+            let sh = px(dpi, SEARCH_H_96);
+            let edit_hwnd = CreateWindowExW(
+                0,
+                edit_cls.as_ptr(),
+                null(),
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+                pad + px(dpi, 10),
+                pad + px(dpi, 8),
+                px(dpi, WIN_W_96) - pad * 2 - px(dpi, 20),
+                sh - px(dpi, 14),
+                hwnd,
+                null_mut(),
+                hinst,
+                null(),
+            );
+
+            let font_search = mk_font(dpi, 15, FW_NORMAL as i32);
+            let font_title = mk_font(dpi, 13, FW_SEMIBOLD as i32);
+            let font_sub = mk_font(dpi, 11, FW_NORMAL as i32);
+            let font_small = mk_font(dpi, 11, FW_MEDIUM as i32);
+
+            SendMessageW(edit_hwnd, WM_SETFONT, font_search as usize, 1);
+            SendMessageW(
+                edit_hwnd,
+                EM_SETMARGINS,
+                (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+                0,
+            );
+            let prev_proc_raw = SetWindowLongPtrW(
+                edit_hwnd,
+                GWLP_WNDPROC,
+                edit_subclass_proc as *const () as isize,
+            );
+            let old_edit_proc: WNDPROC = if prev_proc_raw != 0 {
+                Some(std::mem::transmute::<
+                    isize,
+                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                >(prev_proc_raw))
+            } else {
+                None
+            };
+
+            let state_path = LauncherState::default_state_path();
+            let cache_path = LauncherState::default_cache_path();
+            let state = LauncherState::load_from_path(&state_path);
+            let cached = load_app_cache(&cache_path);
+            let initial_entries = if cached.is_empty() {
+                scan_fast_local_entries()
+            } else {
+                cached
+            };
+            let pending_entries = Arc::new(Mutex::new(None));
+
+            let mut app = AppRuntime {
+                hwnd,
+                edit_hwnd,
+                old_edit_proc,
+                app_icon,
+                tray_added: false,
+                dpi,
+                light: false,
+                br_input: null_mut(),
+                font_search,
+                font_title,
+                font_sub,
+                font_small,
+                visible: false,
+                suppress_blur: false,
+                tab: ViewTab::Home,
+                query: String::new(),
+                entries: initial_entries,
+                ranked: Vec::new(),
+                selected: 0,
+                scroll: 0,
+                hover_row: None,
+                hover_footer: None,
+                state,
+                state_path,
+                cache_path: cache_path.clone(),
+                icon_cache: HashMap::new(),
+                pending_entries: Arc::clone(&pending_entries),
+            };
+            app.update_theme_resources();
+            app.rebuild_ranked();
+            app.add_tray();
+
+            APP.with(|cell| {
+                *cell.borrow_mut() = Some(app);
+            });
+
+            if RegisterHotKey(hwnd, HK_OPEN, MOD_ALT | MOD_NOREPEAT, u32::from(VK_SPACE)) == 0 {
+                let _ = RegisterHotKey(
+                    hwnd,
+                    HK_OPEN,
+                    MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                    u32::from(VK_SPACE),
+                );
+            }
+
+            // Refresh full app + UWP/PWA index once on background thread (exits cleanly, 0 idle threads)
+            spawn_full_index_refresh(hwnd, pending_entries, cache_path);
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            UnregisterHotKey(hwnd, HK_OPEN);
+            if !mutex.is_null() {
+                CloseHandle(mutex);
+            }
+        }
+    }
+}

@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux-core:
+    name: Linux Core, Formal Verification & E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --lib
+      - name: Formal verification + mutation proof
+        run: |
+          cargo test --test formal_invariants
+          python3 .claude/skills/formal-verify-ruststart/scripts/check-mutation.py
+      - name: Build release binary
+        run: cargo build --release
+      - name: End-to-end binary verification
+        run: python3 .claude/skills/verify-ruststart/scripts/verify.py --bin target/release/ruststart
+
+  windows-native:
+    name: Windows Native Win32 Build & Verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (Windows native GUI)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit & formal tests
+        run: cargo test
+      - name: Build Windows release binary
+        run: cargo build --release
+      - name: End-to-end Windows verification
+        run: python .claude/skills/verify-ruststart/scripts/verify.py --bin target/release/ruststart.exe
