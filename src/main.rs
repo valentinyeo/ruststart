@@ -182,6 +182,9 @@ mod win_app {
         DT_VCENTER, DT_WORDBREAK, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT,
         OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     use windows_sys::Win32::System::Power::SetSuspendState;
     use windows_sys::Win32::System::Registry::{
@@ -806,12 +809,19 @@ mod win_app {
                 }
             }
 
-            // Extract all 32x32 app icons off the UI thread so WM_PAINT never touches disk.
+            // Extract all 32x32 app icons off the UI thread with COM STA initialized so
+            // SHGetFileInfoW resolves .lnk shortcut targets and custom icon locations.
+            let com_ok = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0 };
             let mut icons = Vec::with_capacity(dedup.len());
             for e in &dedup {
                 let h = extract_icon_for_entry(e);
                 if h != 0 {
                     icons.push((e.id.clone(), h));
+                }
+            }
+            if com_ok {
+                unsafe {
+                    CoUninitialize();
                 }
             }
 

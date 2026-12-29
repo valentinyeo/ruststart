@@ -1,6 +1,6 @@
 [package]
 name = "ruststart"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2021"
 description = "Ultra-low-footprint Windows Start menu and instant app launcher in pure Rust (0 ms idle CPU, zero Explorer hooks)"
 license = "MIT"
@@ -28,6 +28,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Registry",
