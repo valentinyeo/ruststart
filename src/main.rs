@@ -1797,7 +1797,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
             SetTextColor(hdc, pal.muted);
             let hint = format!("{} matches · Tab switches", app.ranked.len());
             let mut hint_w = to_wide(&hint);
-            let mut hrc = make_rect(rc_sys.right + px(app.dpi, 8), htop, rc.right - pad, htop + px(app.dpi, HDR_H_96));
+            let mut hrc = make_rect(rc_win.right + px(app.dpi, 8), htop, rc.right - pad, htop + px(app.dpi, HDR_H_96));
             DrawTextW(hdc, hint_w.as_mut_ptr(), -1, &mut hrc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         }
 
