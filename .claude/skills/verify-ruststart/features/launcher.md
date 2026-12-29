@@ -10,4 +10,4 @@
 Press the Windows key, click the Windows taskbar Start button, press `Alt+Space`, or click the tray icon. Type to reduce installed Start Menu apps, UWP/PWA apps, and Rust Tools in real time; press `Enter` to launch, `Ctrl+P` to pin/unpin, or click Files/Downloads/Settings/Power in the footer.
 
 ## Automated Proof
-`verify.py` verifies `--version`, `--doctor`, `--self-test`, `--search` app-only reduction ranking against isolated seeded cache/state JSON, and confirms zero `SetTimer` polling loops and zero Explorer DLL injection exist across `src/` (audited for v0.3.2 trayless mode with right-click footer options menu + RefCell re-entrancy paint fix).
+`verify.py` verifies `--version`, `--doctor`, `--self-test`, `--search` app-only reduction ranking against isolated seeded cache/state JSON, and confirms zero `SetTimer` polling loops and zero Explorer DLL injection exist across `src/` (audited for v0.3.3 taskbar 12px floating gap anchor + trayless mode + RefCell re-entrancy paint fix).

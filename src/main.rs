@@ -999,7 +999,8 @@ mod win_app {
                         work.left + margin,
                         (work.right - w - margin).max(work.left + margin),
                     );
-                    (desired_x, (work.bottom - h - margin).max(work.top + margin))
+                    let anchor_bottom = src.top.min(work.bottom);
+                    (desired_x, (anchor_bottom - h - margin).max(work.top + margin))
                 } else {
                     (work.left + margin, (work.bottom - h - margin).max(work.top + margin))
                 };
