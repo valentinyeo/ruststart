@@ -391,6 +391,7 @@ mod win_app {
     const IDM_ROW_LAUNCH: usize = 2001;
     const IDM_ROW_PIN: usize = 2002;
     const IDM_ROW_LOCATION: usize = 2003;
+    const IDM_ROW_UNINSTALL: usize = 2004;
 
     const IDM_PWR_LOCK: usize = 3001;
     const IDM_PWR_SLEEP: usize = 3002;
@@ -1885,15 +1886,129 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
         with_app(|a| a.suppress_blur = false);
     }
 
+    fn spawn_uninstall_entry(
+        entry: AppEntry,
+        hwnd: HWND,
+        pending: Arc<Mutex<Option<PendingIndex>>>,
+        cache_path: PathBuf,
+    ) {
+        let hwnd_addr = hwnd as usize;
+        thread::spawn(move || {
+            let target_dir = entry
+                .icon_path
+                .as_deref()
+                .map(|ip| ip.rsplit_once(',').map(|(fp, _)| fp.trim()).unwrap_or(ip.trim()))
+                .and_then(|f| Path::new(f).parent())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+
+            let tmp_ps1 = env::temp_dir().join("ruststart_uninstall.ps1");
+            let ps1_code = r#"param([string]$AppName, [string]$TargetDir)
+$regPaths = @(
+  "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+  "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+  "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+)
+$nameLow = $AppName.Trim().ToLowerInvariant()
+$dirLow = $TargetDir.Trim().ToLowerInvariant()
+$best = $null
+$bestScore = 0
+foreach ($item in (Get-ItemProperty $regPaths -ErrorAction SilentlyContinue)) {
+  $uninst = [string]$item.UninstallString
+  if (-not $uninst) { continue }
+  $dn = ([string]$item.DisplayName).Trim()
+  if (-not $dn) { continue }
+  $dnLow = $dn.ToLowerInvariant()
+  $score = 0
+  if ($dnLow -eq $nameLow) { $score += 100 }
+  elseif ($dnLow.StartsWith($nameLow + " ") -or $dnLow.StartsWith($nameLow + "-") -or $dnLow.StartsWith($nameLow + " (")) { $score += 90 }
+  elseif ($nameLow.Length -ge 4 -and $dnLow.Contains($nameLow)) { $score += 60 }
+  if ($dirLow.Length -ge 6) {
+    $il = ([string]$item.InstallLocation).ToLowerInvariant()
+    $di = ([string]$item.DisplayIcon).ToLowerInvariant()
+    $ul = $uninst.ToLowerInvariant()
+    if (($il -and $il.Contains($dirLow)) -or ($di -and $di.Contains($dirLow)) -or $ul.Contains($dirLow)) {
+      $score += 85
+    }
+  }
+  if ($score -gt $bestScore) {
+    $bestScore = $score
+    $best = $uninst
+  }
+}
+if ($best -and $bestScore -ge 60) {
+  $cmd = $best.Trim()
+  if ($cmd -match '(?i)^msiexec(\.exe)?\s+') {
+    $uargs = ($cmd -replace '(?i)^msiexec(\.exe)?\s+', '') -replace '(?i)/I\s*\{', '/X{'
+    Start-Process -FilePath "msiexec.exe" -ArgumentList $uargs -Wait
+    exit 0
+  }
+  if ($cmd.StartsWith('"')) {
+    $end = $cmd.IndexOf('"', 1)
+    if ($end -gt 1) {
+      $exe = $cmd.Substring(1, $end - 1)
+      $uargs = $cmd.Substring($end + 1).Trim()
+      if ($uargs) { Start-Process -FilePath $exe -ArgumentList $uargs -Wait }
+      else { Start-Process -FilePath $exe -Wait }
+      exit 0
+    }
+  }
+  $parts = $cmd -split ' ', 2
+  $exe = $parts[0]
+  if (Test-Path -LiteralPath $exe) {
+    if ($parts.Length -gt 1 -and $parts[1].Trim()) { Start-Process -FilePath $exe -ArgumentList $parts[1].Trim() -Wait }
+    else { Start-Process -FilePath $exe -Wait }
+    exit 0
+  }
+  Start-Process -FilePath "cmd.exe" -ArgumentList "/c $cmd" -Wait
+  exit 0
+}
+Start-Process "ms-settings:appsfeatures"
+"#;
+            if fs::write(&tmp_ps1, ps1_code).is_ok() {
+                let _ = Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                    ])
+                    .arg(&tmp_ps1)
+                    .arg("-AppName")
+                    .arg(&entry.name)
+                    .arg("-TargetDir")
+                    .arg(&target_dir)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+                let _ = fs::remove_file(&tmp_ps1);
+            } else {
+                unsafe {
+                    let verb = to_wide("open");
+                    let uri = to_wide("ms-settings:appsfeatures");
+                    ShellExecuteW(null_mut(), verb.as_ptr(), uri.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                }
+            }
+            // Refresh app list automatically after uninstall completes so removed apps disappear immediately.
+            spawn_full_index_refresh(hwnd_addr as HWND, pending, cache_path);
+        });
+    }
+
     unsafe fn show_row_context_menu(hwnd: HWND, tile_idx: usize) {
-        let Some((pinned, shortcut_path)) = with_app(|a| {
+        let Some((pinned, shortcut_path, entry_clone, pending, cache_path)) = with_app(|a| {
             let r = a.ranked.get(tile_idx)?;
             let e = &a.entries[r.index];
             let p = match &e.launch {
                 LaunchTarget::Shortcut(s) => Some(s.clone()),
                 _ => None,
             };
-            Some((r.is_pinned, p))
+            Some((
+                r.is_pinned,
+                p,
+                e.clone(),
+                Arc::clone(&a.pending),
+                a.cache_path.clone(),
+            ))
         })
         .flatten() else {
             return;
@@ -1910,6 +2025,9 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                 let l3 = to_wide("Open File Location");
                 AppendMenuW(menu, MF_STRING, IDM_ROW_LOCATION, l3.as_ptr());
             }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let l4 = to_wide("Uninstall...");
+            AppendMenuW(menu, MF_STRING, IDM_ROW_UNINSTALL, l4.as_ptr());
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | 0x0100, pt.x, pt.y, 0, hwnd, null()) as usize;
@@ -1932,6 +2050,10 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                         let args = to_wide(&format!("/select,\"{p}\""));
                         ShellExecuteW(null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
                     }
+                }
+                IDM_ROW_UNINSTALL => {
+                    hide_launcher_outer();
+                    spawn_uninstall_entry(entry_clone, hwnd, pending, cache_path);
                 }
                 _ => {}
             }
