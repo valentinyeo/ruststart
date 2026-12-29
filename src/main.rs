@@ -983,40 +983,7 @@ mod win_app {
             self.scroll_row = self.scroll_row.min(max_scroll);
         }
 
-        fn sync_query_from_edit(&mut self) {
-            let mut buf = [0u16; 256];
-            let len = unsafe {
-                GetWindowTextW(self.edit_hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize
-            };
-            let next = String::from_utf16_lossy(&buf[..len]);
-            if next != self.query {
-                self.query = next;
-                self.selected = 0;
-                self.scroll_row = 0;
-                self.hover_tile = None;
-                self.rebuild_ranked();
-                self.repaint_now();
-            }
-        }
-
-        fn invalidate(&self) {
-            if !self.hwnd.is_null() {
-                unsafe {
-                    InvalidateRect(self.hwnd, null(), 0);
-                }
-            }
-        }
-
-        fn repaint_now(&self) {
-            if !self.hwnd.is_null() {
-                unsafe {
-                    InvalidateRect(self.hwnd, null(), 0);
-                    UpdateWindow(self.hwnd);
-                }
-            }
-        }
-
-        fn position_window(&self) {
+        fn calc_window_rect(&self) -> (i32, i32, i32, i32) {
             unsafe {
                 let mut work: RECT = std::mem::zeroed();
                 SystemParametersInfoW(
@@ -1034,17 +1001,19 @@ mod win_app {
                         work.top + (work.bottom - work.top - h) / 2,
                     )
                 } else if let Some(src) = start_button_rect() {
-                    let desired_x = src.left.clamp(work.left + margin, (work.right - w - margin).max(work.left + margin));
+                    let desired_x = src.left.clamp(
+                        work.left + margin,
+                        (work.right - w - margin).max(work.left + margin),
+                    );
                     (desired_x, (work.bottom - h - margin).max(work.top + margin))
                 } else {
                     (work.left + margin, (work.bottom - h - margin).max(work.top + margin))
                 };
-                SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, 0);
+                (x, y, w, h)
             }
         }
 
-        fn show_launcher(&mut self) {
-            self.update_theme_resources();
+        fn prepare_show(&mut self) -> (HWND, HWND, i32, i32, i32, i32) {
             self.query.clear();
             self.selected = 0;
             self.scroll_row = 0;
@@ -1052,60 +1021,35 @@ mod win_app {
             self.hover_all_btn = false;
             self.hover_footer = None;
             self.rebuild_ranked();
-            unsafe {
-                let empty = to_wide("");
-                SetWindowTextW(self.edit_hwnd, empty.as_ptr());
-                self.position_window();
-                ShowWindow(self.hwnd, SW_SHOW);
-                SetForegroundWindow(self.hwnd);
-                SetFocus(self.edit_hwnd);
-            }
             self.visible = true;
-            self.repaint_now();
+            let (x, y, w, h) = self.calc_window_rect();
+            (self.hwnd, self.edit_hwnd, x, y, w, h)
         }
 
-        fn hide_launcher(&mut self) {
+        fn prepare_hide(&mut self) -> Option<HWND> {
             if !self.visible {
-                return;
+                return None;
             }
             self.visible = false;
-            unsafe {
-                ShowWindow(self.hwnd, SW_HIDE);
-            }
+            Some(self.hwnd)
         }
 
-        fn toggle_launcher(&mut self) {
-            if self.visible {
-                self.hide_launcher();
-            } else {
-                self.show_launcher();
-            }
-        }
-
-        fn launch_selected(&mut self) {
-            let Some(ranked) = self.ranked.get(self.selected) else {
-                return;
-            };
+        fn take_launch_selected(&mut self) -> Option<(HWND, LaunchTarget)> {
+            let ranked = self.ranked.get(self.selected)?;
             let entry = self.entries[ranked.index].clone();
-            self.launch_entry(&entry);
-        }
-
-        fn launch_entry(&mut self, entry: &AppEntry) {
             self.state.record_launch(&entry.id, now_unix());
             let _ = self.state.save_atomic(&self.state_path);
-            self.hide_launcher();
-            execute_launch_target(self.hwnd, &entry.launch);
+            self.visible = false;
+            Some((self.hwnd, entry.launch))
         }
 
-        fn toggle_pin_at(&mut self, ranked_idx: usize) {
-            let Some(r) = self.ranked.get(ranked_idx) else {
-                return;
-            };
+        fn toggle_pin_at(&mut self, ranked_idx: usize) -> Option<HWND> {
+            let r = self.ranked.get(ranked_idx)?;
             let id = self.entries[r.index].id.clone();
             self.state.toggle_pin(&id);
             let _ = self.state.save_atomic(&self.state_path);
             self.rebuild_ranked();
-            self.repaint_now();
+            Some(self.hwnd)
         }
 
         fn add_tray(&mut self) {
@@ -1226,6 +1170,73 @@ mod win_app {
         }
     }
 
+    unsafe fn repaint_hwnd_now(hwnd: HWND) {
+        if !hwnd.is_null() {
+            InvalidateRect(hwnd, null(), 0);
+            UpdateWindow(hwnd);
+        }
+    }
+
+    unsafe fn show_launcher_outer() {
+        let Some((hwnd, edit_hwnd, x, y, w, h)) = with_app(|a| a.prepare_show()) else {
+            return;
+        };
+        let empty = to_wide("");
+        SetWindowTextW(edit_hwnd, empty.as_ptr());
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, 0);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(edit_hwnd);
+        repaint_hwnd_now(hwnd);
+    }
+
+    unsafe fn hide_launcher_outer() {
+        if let Some(hwnd) = with_app(|a| a.prepare_hide()).flatten() {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+
+    unsafe fn toggle_launcher_outer() {
+        let is_vis = with_app(|a| a.visible).unwrap_or(false);
+        if is_vis {
+            hide_launcher_outer();
+        } else {
+            show_launcher_outer();
+        }
+    }
+
+    unsafe fn launch_selected_outer() {
+        if let Some((hwnd, target)) = with_app(|a| a.take_launch_selected()).flatten() {
+            ShowWindow(hwnd, SW_HIDE);
+            execute_launch_target(hwnd, &target);
+        }
+    }
+
+    unsafe fn sync_query_from_edit_outer() {
+        let Some((hwnd, edit_hwnd)) = with_app(|a| (a.hwnd, a.edit_hwnd)) else {
+            return;
+        };
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(edit_hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize;
+        let next = String::from_utf16_lossy(&buf[..len]);
+        let changed = with_app(|a| {
+            if next != a.query {
+                a.query = next;
+                a.selected = 0;
+                a.scroll_row = 0;
+                a.hover_tile = None;
+                a.rebuild_ranked();
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+        if changed {
+            repaint_hwnd_now(hwnd);
+        }
+    }
+
     unsafe fn show_power_menu(hwnd: HWND) {
         with_app(|a| a.suppress_blur = true);
         let menu = CreatePopupMenu();
@@ -1251,7 +1262,7 @@ mod win_app {
                 _ => None,
             };
             if let Some(a) = act {
-                with_app(|app| app.hide_launcher());
+                hide_launcher_outer();
                 execute_system_action(hwnd, a);
             }
         }
@@ -1540,9 +1551,7 @@ mod win_app {
         DestroyMenu(menu);
 
         match cmd {
-            IDM_OPEN => {
-                with_app(|a| a.show_launcher());
-            }
+            IDM_OPEN => show_launcher_outer(),
             IDM_CAPTURE_WIN => {
                 let prev = CAPTURE_WIN_KEY.load(Ordering::Relaxed);
                 CAPTURE_WIN_KEY.store(!prev, Ordering::SeqCst);
@@ -1610,17 +1619,17 @@ mod win_app {
             DestroyMenu(menu);
             match cmd {
                 IDM_ROW_LAUNCH => {
-                    with_app(|a| {
-                        a.selected = tile_idx;
-                        a.launch_selected();
-                    });
+                    with_app(|a| a.selected = tile_idx);
+                    launch_selected_outer();
                 }
                 IDM_ROW_PIN => {
-                    with_app(|a| a.toggle_pin_at(tile_idx));
+                    if let Some(h) = with_app(|a| a.toggle_pin_at(tile_idx)).flatten() {
+                        repaint_hwnd_now(h);
+                    }
                 }
                 IDM_ROW_LOCATION => {
                     if let Some(p) = shortcut_path {
-                        with_app(|a| a.hide_launcher());
+                        hide_launcher_outer();
                         let verb = to_wide("open");
                         let exe = to_wide("explorer.exe");
                         let args = to_wide(&format!("/select,\"{p}\""));
@@ -1643,31 +1652,37 @@ mod win_app {
             let vk = wp as u16;
             let ctrl = (GetKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0;
             if vk == VK_ESCAPE {
-                with_app(|a| {
+                let clear_target = with_app(|a| {
                     if !a.query.is_empty() {
                         a.query.clear();
-                        let empty = to_wide("");
-                        SetWindowTextW(a.edit_hwnd, empty.as_ptr());
                         a.selected = 0;
                         a.scroll_row = 0;
                         a.rebuild_ranked();
-                        a.repaint_now();
+                        Some((a.hwnd, a.edit_hwnd))
                     } else {
-                        a.hide_launcher();
+                        None
                     }
-                });
+                })
+                .flatten();
+                if let Some((main_h, edit_h)) = clear_target {
+                    let empty = to_wide("");
+                    SetWindowTextW(edit_h, empty.as_ptr());
+                    repaint_hwnd_now(main_h);
+                } else {
+                    hide_launcher_outer();
+                }
                 return 0;
             }
             if vk == VK_RETURN {
-                with_app(|a| a.launch_selected());
+                launch_selected_outer();
                 return 0;
             }
             let nav_lr = (vk == VK_LEFT || vk == VK_RIGHT)
                 && with_app(|a| a.query.is_empty()).unwrap_or(false);
             if vk == VK_DOWN || vk == VK_UP || vk == VK_PRIOR || vk == VK_NEXT || nav_lr {
-                with_app(|a| {
+                let main_h = with_app(|a| {
                     if a.ranked.is_empty() {
-                        return;
+                        return null_mut();
                     }
                     let last = a.ranked.len() - 1;
                     let page = a.visible_rows() * GRID_COLS;
@@ -1680,12 +1695,14 @@ mod win_app {
                         _ => a.selected = a.selected.saturating_sub(page),
                     }
                     a.ensure_selected_visible();
-                    a.repaint_now();
-                });
+                    a.hwnd
+                })
+                .unwrap_or(null_mut());
+                repaint_hwnd_now(main_h);
                 return 0;
             }
             if vk == VK_TAB {
-                with_app(|a| {
+                let main_h = with_app(|a| {
                     a.tab = match a.tab {
                         ViewTab::Home => ViewTab::AllApps,
                         ViewTab::AllApps => ViewTab::Home,
@@ -1693,15 +1710,21 @@ mod win_app {
                     a.selected = 0;
                     a.scroll_row = 0;
                     a.rebuild_ranked();
-                    a.repaint_now();
-                });
+                    a.hwnd
+                })
+                .unwrap_or(null_mut());
+                repaint_hwnd_now(main_h);
                 return 0;
             }
             if ctrl && (vk == b'P' as u16) {
-                with_app(|a| {
+                if let Some(h) = with_app(|a| {
                     let sel = a.selected;
-                    a.toggle_pin_at(sel);
-                });
+                    a.toggle_pin_at(sel)
+                })
+                .flatten()
+                {
+                    repaint_hwnd_now(h);
+                }
                 return 0;
             }
             if vk == VK_F5 {
@@ -1719,7 +1742,7 @@ mod win_app {
         };
         // Immediately sync search reduction on any edit key/char/paste/cut message.
         if matches!(msg, WM_KEYDOWN | 0x0102 | 0x0302 | 0x0300 | 0x0303) {
-            with_app(|a| a.sync_query_from_edit());
+            sync_query_from_edit_outer();
         }
         ret
     }
@@ -1734,22 +1757,22 @@ mod win_app {
             WM_TRAYICON => {
                 let ev = (lp as usize & 0xFFFF) as u32;
                 if ev == WM_LBUTTONUP {
-                    with_app(|a| a.toggle_launcher());
+                    toggle_launcher_outer();
                 } else if ev == WM_RBUTTONUP {
                     show_tray_menu(hwnd);
                 }
                 return 0;
             }
             WM_TOGGLE_SHOW => {
-                with_app(|a| a.toggle_launcher());
+                toggle_launcher_outer();
                 return 0;
             }
             WM_HOTKEY if wp as i32 == HK_OPEN => {
-                with_app(|a| a.toggle_launcher());
+                toggle_launcher_outer();
                 return 0;
             }
             WM_APPS_READY => {
-                with_app(|a| {
+                let need_paint = with_app(|a| {
                     let next = a.pending.lock().ok().and_then(|mut g| g.take());
                     if let Some(pkg) = next {
                         a.entries = pkg.entries;
@@ -1762,40 +1785,50 @@ mod win_app {
                             }
                         }
                         a.rebuild_ranked();
-                        a.invalidate();
+                        a.visible
+                    } else {
+                        false
                     }
-                });
+                })
+                .unwrap_or(false);
+                if need_paint {
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 return 0;
             }
             WM_ACTIVATE => {
                 if (wp & 0xFFFF) as u32 == WA_INACTIVE {
-                    with_app(|a| {
-                        if !a.suppress_blur {
-                            a.hide_launcher();
-                        }
-                    });
+                    let should_hide = with_app(|a| !a.suppress_blur && a.visible).unwrap_or(false);
+                    if should_hide {
+                        hide_launcher_outer();
+                    }
                 }
                 return 0;
             }
             WM_COMMAND => {
                 let code = ((wp >> 16) & 0xFFFF) as u32;
                 if code == EN_CHANGE {
-                    with_app(|a| a.sync_query_from_edit());
+                    sync_query_from_edit_outer();
                     return 0;
                 }
             }
             WM_CTLCOLOREDIT => {
-                return with_app(|a| {
+                return APP.with(|cell| {
+                    let Ok(b) = cell.try_borrow() else {
+                        return 0;
+                    };
+                    let Some(a) = b.as_ref() else {
+                        return 0;
+                    };
                     let hdc = wp as HDC;
                     SetTextColor(hdc, a.pal().text);
                     SetBkColor(hdc, a.pal().search_bg);
                     a.br_input as isize
-                })
-                .unwrap_or(0);
+                });
             }
             WM_MOUSEMOVE => {
                 let pt = point_from_lparam(lp);
-                with_app(|a| {
+                let dirty = with_app(|a| {
                     let ht = a.hit_tile(pt);
                     let ha = a.query.trim().is_empty() && in_rect(pt, a.all_apps_btn_rect());
                     let hf = a.footer_buttons().iter().position(|b| in_rect(pt, b.rc));
@@ -1806,9 +1839,15 @@ mod win_app {
                         if let Some(t) = ht {
                             a.selected = t;
                         }
-                        a.invalidate();
+                        true
+                    } else {
+                        false
                     }
-                });
+                })
+                .unwrap_or(false);
+                if dirty {
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 return 0;
             }
             WM_MOUSEWHEEL => {
@@ -1821,13 +1860,19 @@ mod win_app {
                     } else {
                         a.scroll_row = (a.scroll_row + 1).min(max_scroll);
                     }
-                    a.invalidate();
                 });
+                InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
             WM_LBUTTONDOWN => {
                 let pt = point_from_lparam(lp);
-                let footer_click = with_app(|a| {
+                enum ClickOutcome {
+                    None,
+                    Repaint,
+                    LaunchSelected,
+                    Footer(FooterKind),
+                }
+                let outcome = with_app(|a| {
                     if a.query.trim().is_empty() && in_rect(pt, a.all_apps_btn_rect()) {
                         a.tab = match a.tab {
                             ViewTab::Home => ViewTab::AllApps,
@@ -1836,43 +1881,51 @@ mod win_app {
                         a.selected = 0;
                         a.scroll_row = 0;
                         a.rebuild_ranked();
-                        a.repaint_now();
-                        return None;
+                        return ClickOutcome::Repaint;
                     }
                     if let Some(tile) = a.hit_tile(pt) {
                         a.selected = tile;
-                        a.launch_selected();
-                        return None;
+                        return ClickOutcome::LaunchSelected;
                     }
                     for btn in a.footer_buttons() {
                         if in_rect(pt, btn.rc) {
-                            return Some(btn.kind);
+                            return ClickOutcome::Footer(btn.kind);
                         }
                     }
-                    None
+                    ClickOutcome::None
                 })
-                .flatten();
-                if let Some(kind) = footer_click {
-                    match kind {
+                .unwrap_or(ClickOutcome::None);
+                match outcome {
+                    ClickOutcome::None => {}
+                    ClickOutcome::Repaint => repaint_hwnd_now(hwnd),
+                    ClickOutcome::LaunchSelected => launch_selected_outer(),
+                    ClickOutcome::Footer(kind) => match kind {
                         FooterKind::Files => {
-                            with_app(|a| a.hide_launcher());
+                            hide_launcher_outer();
                             execute_system_action(hwnd, SystemAction::Explorer);
                         }
                         FooterKind::Downloads => {
-                            with_app(|a| a.hide_launcher());
+                            hide_launcher_outer();
                             if let Ok(profile) = env::var("USERPROFILE") {
                                 let dl = PathBuf::from(profile).join("Downloads");
                                 let verb = to_wide("open");
                                 let p = to_wide(&dl.to_string_lossy());
-                                ShellExecuteW(null_mut(), verb.as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                                ShellExecuteW(
+                                    null_mut(),
+                                    verb.as_ptr(),
+                                    p.as_ptr(),
+                                    null(),
+                                    null(),
+                                    SW_SHOWNORMAL,
+                                );
                             }
                         }
                         FooterKind::Settings => {
-                            with_app(|a| a.hide_launcher());
+                            hide_launcher_outer();
                             execute_system_action(hwnd, SystemAction::Settings);
                         }
                         FooterKind::Power => show_power_menu(hwnd),
-                    }
+                    },
                 }
                 return 0;
             }
@@ -1884,10 +1937,8 @@ mod win_app {
                 return 0;
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
-                with_app(|a| {
-                    a.update_theme_resources();
-                    a.invalidate();
-                });
+                with_app(|a| a.update_theme_resources());
+                InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
             WM_ERASEBKGND => return 1,
@@ -1899,7 +1950,13 @@ mod win_app {
                 let mem = CreateCompatibleDC(hdc);
                 let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
                 let old = SelectObject(mem, bmp);
-                with_app(|a| draw_launcher(a, mem, rc));
+                APP.with(|cell| {
+                    if let Ok(b) = cell.try_borrow() {
+                        if let Some(a) = b.as_ref() {
+                            draw_launcher(a, mem, rc);
+                        }
+                    }
+                });
                 BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
                 SelectObject(mem, old);
                 DeleteObject(bmp);
