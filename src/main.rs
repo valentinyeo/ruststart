@@ -989,7 +989,7 @@ mod win_app {
         DeleteObject(bg_br);
 
         // Outer border
-        let border_pen = CreatePen(PS_SOLID as i32, 1, pal.border);
+        let border_pen = CreatePen(PS_SOLID, 1, pal.border);
         let old_pen = SelectObject(hdc, border_pen);
         let surface_br = CreateSolidBrush(pal.input_bg);
         let old_br = SelectObject(hdc, surface_br);
@@ -1062,7 +1062,7 @@ mod win_app {
                 if is_sel || is_hov {
                     let fill = if is_sel { pal.row_sel } else { pal.row_hover };
                     let br = CreateSolidBrush(fill);
-                    let p = CreatePen(PS_SOLID as i32, 1, if is_sel { pal.accent } else { fill });
+                    let p = CreatePen(PS_SOLID, 1, if is_sel { pal.accent } else { fill });
                     let pb = SelectObject(hdc, br);
                     let pp = SelectObject(hdc, p);
                     RoundRect(hdc, row_rc.left, row_rc.top, row_rc.right, row_rc.bottom, px(app.dpi, 7), px(app.dpi, 7));

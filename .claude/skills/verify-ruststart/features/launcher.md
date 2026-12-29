@@ -10,4 +10,4 @@
 Press `Alt+Space`, click the taskbar-pinned `ruststart.exe`, or click the tray icon. Type to filter installed Start Menu apps, UWP/PWA apps, and Rust Tools instantly; press `Enter` to launch, `Ctrl+P` to pin/unpin, `Tab` to switch Home/All Apps, or click Settings/Files/Lock/Sleep/Restart/Shut Down in the footer.
 
 ## Automated Proof
-`verify.py` verifies `--version`, `--doctor`, `--self-test`, `--search` ranking against isolated seeded cache/state JSON, and confirms zero `WH_KEYBOARD_LL` hooks and zero `SetTimer` polling loops exist across `src/` (audited for v0.1.0 Windows Win32_Storage_FileSystem SHGetFileInfoW build fix).
+`verify.py` verifies `--version`, `--doctor`, `--self-test`, `--search` ranking against isolated seeded cache/state JSON, and confirms zero `WH_KEYBOARD_LL` hooks and zero `SetTimer` polling loops exist across `src/` (audited for v0.1.0 Windows Clippy clean release).
