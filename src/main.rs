@@ -170,7 +170,7 @@ mod win_app {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -185,8 +185,9 @@ mod win_app {
 
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT,
-        MAX_PATH, POINT, RECT, SIZE, WPARAM,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND,
+        INVALID_HANDLE_VALUE, LPARAM, LRESULT, MAX_PATH, POINT, RECT, SIZE, WAIT_OBJECT_0,
+        WAIT_TIMEOUT, WPARAM,
     };
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -201,6 +202,10 @@ mod win_app {
         FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
         SRCCOPY, TRANSPARENT,
     };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    };
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
     };
@@ -212,7 +217,8 @@ mod win_app {
     };
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
     use windows_sys::Win32::System::Threading::{
-        AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId, CREATE_NO_WINDOW,
+        AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId,
+        WaitForMultipleObjects, CREATE_NO_WINDOW, INFINITE,
     };
     use windows_sys::Win32::UI::Controls::EM_SETMARGINS;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
@@ -269,6 +275,8 @@ mod win_app {
     static CAPTURE_WIN_KEY: AtomicBool = AtomicBool::new(true);
     static LAUNCHER_VISIBLE: AtomicBool = AtomicBool::new(false);
     static SUPPRESS_BLUR: AtomicBool = AtomicBool::new(false);
+    static INDEX_REFRESHING: AtomicBool = AtomicBool::new(false);
+    static LAST_INDEX_UNIX: AtomicU64 = AtomicU64::new(0);
     static WIN_DOWN: AtomicBool = AtomicBool::new(false);
     static WIN_COMBO: AtomicBool = AtomicBool::new(false);
     static SWALLOW_START_UP: AtomicBool = AtomicBool::new(false);
@@ -1129,6 +1137,9 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
         pending: Arc<Mutex<Option<PendingIndex>>>,
         cache_path: PathBuf,
     ) {
+        if INDEX_REFRESHING.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let hwnd_addr = hwnd as usize;
         thread::spawn(move || {
             let local_entries = scan_fast_local_entries();
@@ -1279,8 +1290,102 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                     }
                 }
             }
+            LAST_INDEX_UNIX.store(now_unix(), Ordering::SeqCst);
+            INDEX_REFRESHING.store(false, Ordering::SeqCst);
             unsafe {
                 PostMessageW(hwnd_addr as HWND, WM_APPS_READY, 0, 0);
+            }
+        });
+    }
+
+    /// Event-driven kernel directory watcher on Start Menu Programs folders (0 ms idle CPU).
+    /// Automatically refreshes the app index ~1.5s after any installer creates or removes shortcuts.
+    fn spawn_start_menu_watcher(
+        hwnd: HWND,
+        pending: Arc<Mutex<Option<PendingIndex>>>,
+        cache_path: PathBuf,
+    ) {
+        let hwnd_addr = hwnd as usize;
+        thread::spawn(move || unsafe {
+            let mut dirs = Vec::new();
+            if let Ok(appdata) = env::var("APPDATA") {
+                let p = PathBuf::from(appdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs");
+                if p.exists() {
+                    dirs.push(p);
+                }
+            }
+            if let Ok(progdata) = env::var("PROGRAMDATA") {
+                let p = PathBuf::from(progdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs");
+                if p.exists() {
+                    dirs.push(p);
+                }
+            }
+            let flags = FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_LAST_WRITE;
+            let mut handles: Vec<HANDLE> = Vec::new();
+            for d in &dirs {
+                let w = to_wide(&d.to_string_lossy());
+                let h = FindFirstChangeNotificationW(w.as_ptr(), 1, flags);
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    handles.push(h);
+                }
+            }
+            if handles.is_empty() {
+                return;
+            }
+            loop {
+                let res = WaitForMultipleObjects(
+                    handles.len() as u32,
+                    handles.as_ptr(),
+                    0,
+                    INFINITE,
+                );
+                if HOOK_HWND.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                let idx = res.wrapping_sub(WAIT_OBJECT_0) as usize;
+                if idx >= handles.len() {
+                    break;
+                }
+                let _ = FindNextChangeNotification(handles[idx]);
+                // Coalesce burst writes from installers (1.5s quiet window) before refreshing once.
+                loop {
+                    let burst = WaitForMultipleObjects(
+                        handles.len() as u32,
+                        handles.as_ptr(),
+                        0,
+                        1500,
+                    );
+                    if burst == WAIT_TIMEOUT {
+                        break;
+                    }
+                    let bidx = burst.wrapping_sub(WAIT_OBJECT_0) as usize;
+                    if bidx < handles.len() {
+                        let _ = FindNextChangeNotification(handles[bidx]);
+                    } else {
+                        break;
+                    }
+                }
+                if HOOK_HWND.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                spawn_full_index_refresh(
+                    hwnd_addr as HWND,
+                    Arc::clone(&pending),
+                    cache_path.clone(),
+                );
+            }
+            for h in handles {
+                let _ = FindCloseChangeNotification(h);
             }
         });
     }
@@ -1737,6 +1842,15 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
             AttachThreadInput(cur_tid, fg_tid, 0);
         }
         repaint_hwnd_now(hwnd);
+        // Quietly catch Microsoft Store / MSIX installs on open if >5 min since last index refresh.
+        let last = LAST_INDEX_UNIX.load(Ordering::Relaxed);
+        if last > 0 && now_unix().saturating_sub(last) >= 300 {
+            if let Some((pending, cache_path)) =
+                with_app(|a| (Arc::clone(&a.pending), a.cache_path.clone()))
+            {
+                spawn_full_index_refresh(hwnd, pending, cache_path);
+            }
+        }
     }
 
     unsafe fn hide_launcher_outer() {
@@ -2936,8 +3050,9 @@ Start-Process "ms-settings:appsfeatures"
             let h_kbd: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0);
             let h_mouse: HHOOK = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), hinst, 0);
 
-            // Refresh full app + UWP/PWA index and pre-load all 32x32 icons once on background thread
-            spawn_full_index_refresh(hwnd, pending, cache_path);
+            // Refresh full app + UWP/PWA index once on background thread, then watch Start Menu folders (0 ms idle CPU).
+            spawn_full_index_refresh(hwnd, Arc::clone(&pending), cache_path.clone());
+            spawn_start_menu_watcher(hwnd, pending, cache_path);
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
