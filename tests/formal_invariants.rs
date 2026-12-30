@@ -10,6 +10,7 @@ fn arb_source() -> impl Strategy<Value = EntrySource> {
         Just(EntrySource::RustTools),
         Just(EntrySource::StartMenuUser),
         Just(EntrySource::StartMenuCommon),
+        Just(EntrySource::Desktop),
         Just(EntrySource::AppsFolder),
         Just(EntrySource::System),
     ]

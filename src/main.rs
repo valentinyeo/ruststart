@@ -936,6 +936,44 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
         (entries, lnk_meta, ua_counts)
     }
 
+    fn scan_desktop_shortcuts(dir: &Path, out: &mut Vec<AppEntry>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for item in rd.flatten() {
+            let path = item.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if ext != "lnk" {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_junk_shortcut(stem) {
+                continue;
+            }
+            let full = path.to_string_lossy().to_string();
+            let kind = classify_entry_kind(stem, "Desktop", None);
+            out.push(AppEntry {
+                id: format!("lnk:{}", full.to_ascii_lowercase()),
+                name: stem.trim().to_string(),
+                subtitle: "Desktop".to_string(),
+                launch: LaunchTarget::Shortcut(full),
+                source: EntrySource::Desktop,
+                kind,
+                icon_path: None,
+                keywords: String::new(),
+            });
+        }
+    }
+
     fn scan_fast_local_entries() -> Vec<AppEntry> {
         let mut entries = Vec::new();
         if let Ok(appdata) = env::var("APPDATA") {
@@ -958,6 +996,14 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                 EntrySource::StartMenuCommon,
                 &mut entries,
             );
+        }
+        if let Ok(public_dir) = env::var("PUBLIC") {
+            let pub_desk = PathBuf::from(&public_dir).join("Desktop");
+            scan_desktop_shortcuts(&pub_desk, &mut entries);
+        }
+        if let Ok(profile) = env::var("USERPROFILE") {
+            let user_desk = PathBuf::from(&profile).join("Desktop");
+            scan_desktop_shortcuts(&user_desk, &mut entries);
         }
         entries.extend(windows_settings_entries());
         deduplicate_entries(entries)
@@ -1307,7 +1353,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
     ) {
         let hwnd_addr = hwnd as usize;
         thread::spawn(move || unsafe {
-            let mut dirs = Vec::new();
+            let mut watch_dirs: Vec<(PathBuf, i32)> = Vec::new();
             if let Ok(appdata) = env::var("APPDATA") {
                 let p = PathBuf::from(appdata)
                     .join("Microsoft")
@@ -1315,7 +1361,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                     .join("Start Menu")
                     .join("Programs");
                 if p.exists() {
-                    dirs.push(p);
+                    watch_dirs.push((p, 1));
                 }
             }
             if let Ok(progdata) = env::var("PROGRAMDATA") {
@@ -1325,16 +1371,28 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                     .join("Start Menu")
                     .join("Programs");
                 if p.exists() {
-                    dirs.push(p);
+                    watch_dirs.push((p, 1));
+                }
+            }
+            if let Ok(public_dir) = env::var("PUBLIC") {
+                let p = PathBuf::from(public_dir).join("Desktop");
+                if p.exists() {
+                    watch_dirs.push((p, 0));
+                }
+            }
+            if let Ok(profile) = env::var("USERPROFILE") {
+                let p = PathBuf::from(profile).join("Desktop");
+                if p.exists() {
+                    watch_dirs.push((p, 0));
                 }
             }
             let flags = FILE_NOTIFY_CHANGE_FILE_NAME
                 | FILE_NOTIFY_CHANGE_DIR_NAME
                 | FILE_NOTIFY_CHANGE_LAST_WRITE;
             let mut handles: Vec<HANDLE> = Vec::new();
-            for d in &dirs {
+            for (d, subtree) in &watch_dirs {
                 let w = to_wide(&d.to_string_lossy());
-                let h = FindFirstChangeNotificationW(w.as_ptr(), 1, flags);
+                let h = FindFirstChangeNotificationW(w.as_ptr(), *subtree, flags);
                 if !h.is_null() && h != INVALID_HANDLE_VALUE {
                     handles.push(h);
                 }

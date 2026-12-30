@@ -16,6 +16,7 @@ pub enum EntrySource {
     RustTools,
     StartMenuUser,
     StartMenuCommon,
+    Desktop,
     AppsFolder,
     System,
 }
@@ -23,9 +24,10 @@ pub enum EntrySource {
 impl EntrySource {
     pub fn priority(self) -> u8 {
         match self {
-            Self::StartMenuUser => 5,
-            Self::StartMenuCommon => 4,
-            Self::RustTools => 3,
+            Self::StartMenuUser => 6,
+            Self::StartMenuCommon => 5,
+            Self::RustTools => 4,
+            Self::Desktop => 3,
             Self::AppsFolder => 2,
             Self::System => 1,
         }
@@ -190,6 +192,10 @@ pub fn classify_entry_kind(name: &str, folder: &str, target_or_aumid: Option<&st
         "ubisoft connect",
         "ea app",
         "riot client",
+        "farmville",
+        "zynga",
+        "vicelauncher",
+        "artcraft launcher",
     ];
     if game_name_hits.iter().any(|g| nl.contains(g)) {
         return EntryKind::Game;
