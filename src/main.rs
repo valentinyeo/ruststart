@@ -212,7 +212,7 @@ mod win_app {
     };
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
     use windows_sys::Win32::System::Threading::{
-        CreateMutexW, GetCurrentProcess, CREATE_NO_WINDOW,
+        AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId, CREATE_NO_WINDOW,
     };
     use windows_sys::Win32::UI::Controls::EM_SETMARGINS;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
@@ -225,21 +225,22 @@ mod win_app {
         ExtractIconExW, SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CallNextHookEx, CallWindowProcW, CreateIconIndirect, CreatePopupMenu,
-        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, DrawIconEx,
-        FindWindowExW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect,
-        GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
-        RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-        SetWindowTextW, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
-        TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, EN_CHANGE,
-        ES_AUTOHSCROLL, GWLP_WNDPROC, HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDYES,
-        KBDLLHOOKSTRUCT, MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-        MSLLHOOKSTRUCT, MSG, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-        TPM_RIGHTBUTTON, WA_INACTIVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_COMMAND,
-        WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT,
-        WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WNDCLASSEXW, WNDPROC,
-        WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        AppendMenuW, BringWindowToTop, CallNextHookEx, CallWindowProcW, CreateIconIndirect,
+        CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+        DispatchMessageW, DrawIconEx, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+        SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+        SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
+        UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, EN_CHANGE, ES_AUTOHSCROLL,
+        GWLP_WNDPROC, HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDYES, KBDLLHOOKSTRUCT,
+        MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSLLHOOKSTRUCT,
+        MSG, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
+        WA_INACTIVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CTLCOLOREDIT,
+        WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_SETFONT, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WNDCLASSEXW,
+        WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     const EC_LEFTMARGIN: u32 = 1;
@@ -249,6 +250,7 @@ mod win_app {
 
     const WM_TOGGLE_SHOW: u32 = WM_APP + 2;
     const WM_APPS_READY: u32 = WM_APP + 3;
+    const WM_HIDE_LAUNCHER: u32 = WM_APP + 4;
 
     const IDM_POS_LEFT: usize = 1002;
     const IDM_POS_CENTER: usize = 1003;
@@ -265,9 +267,16 @@ mod win_app {
 
     static HOOK_HWND: AtomicUsize = AtomicUsize::new(0);
     static CAPTURE_WIN_KEY: AtomicBool = AtomicBool::new(true);
+    static LAUNCHER_VISIBLE: AtomicBool = AtomicBool::new(false);
+    static SUPPRESS_BLUR: AtomicBool = AtomicBool::new(false);
     static WIN_DOWN: AtomicBool = AtomicBool::new(false);
     static WIN_COMBO: AtomicBool = AtomicBool::new(false);
     static SWALLOW_START_UP: AtomicBool = AtomicBool::new(false);
+
+    fn set_suppress_blur(suppress: bool) {
+        SUPPRESS_BLUR.store(suppress, Ordering::SeqCst);
+        with_app(|a| a.suppress_blur = suppress);
+    }
 
     unsafe fn start_button_rect() -> Option<RECT> {
         let tray_cls = to_wide("Shell_TrayWnd");
@@ -349,6 +358,16 @@ mod win_app {
                 let msg = wp as u32;
                 let is_win = vk == VK_LWIN || vk == VK_RWIN;
                 if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    if vk == VK_ESCAPE
+                        && LAUNCHER_VISIBLE.load(Ordering::Relaxed)
+                        && !SUPPRESS_BLUR.load(Ordering::Relaxed)
+                    {
+                        let h = HOOK_HWND.load(Ordering::Relaxed);
+                        if h != 0 {
+                            PostMessageW(h as HWND, WM_HIDE_LAUNCHER, 0, 0);
+                            return 1;
+                        }
+                    }
                     if is_win {
                         if !WIN_DOWN.swap(true, Ordering::SeqCst) {
                             WIN_COMBO.store(false, Ordering::SeqCst);
@@ -374,11 +393,11 @@ mod win_app {
     }
 
     unsafe extern "system" fn ll_mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        if code >= 0 && CAPTURE_WIN_KEY.load(Ordering::Relaxed) && lp != 0 {
+        if code >= 0 && lp != 0 {
             let msg = wp as u32;
-            if msg == WM_LBUTTONDOWN {
-                let ms = &*(lp as *const MSLLHOOKSTRUCT);
-                if point_hits_any_start_button(ms.pt) {
+            let ms = &*(lp as *const MSLLHOOKSTRUCT);
+            if CAPTURE_WIN_KEY.load(Ordering::Relaxed) {
+                if msg == WM_LBUTTONDOWN && point_hits_any_start_button(ms.pt) {
                     SWALLOW_START_UP.store(true, Ordering::SeqCst);
                     let h = HOOK_HWND.load(Ordering::Relaxed);
                     if h != 0 {
@@ -386,8 +405,24 @@ mod win_app {
                     }
                     return 1;
                 }
-            } else if msg == WM_LBUTTONUP && SWALLOW_START_UP.swap(false, Ordering::SeqCst) {
-                return 1;
+                if msg == WM_LBUTTONUP && SWALLOW_START_UP.swap(false, Ordering::SeqCst) {
+                    return 1;
+                }
+            }
+            if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN)
+                && LAUNCHER_VISIBLE.load(Ordering::Relaxed)
+                && !SUPPRESS_BLUR.load(Ordering::Relaxed)
+            {
+                let h = HOOK_HWND.load(Ordering::Relaxed);
+                if h != 0 {
+                    let mut rc: RECT = std::mem::zeroed();
+                    if GetWindowRect(h as HWND, &mut rc) != 0
+                        && !in_rect(ms.pt, rc)
+                        && !point_hits_any_start_button(ms.pt)
+                    {
+                        PostMessageW(h as HWND, WM_HIDE_LAUNCHER, 0, 0);
+                    }
+                }
             }
         }
         CallNextHookEx(null_mut(), code, wp, lp)
@@ -400,8 +435,9 @@ mod win_app {
 
     const IDM_PWR_LOCK: usize = 3001;
     const IDM_PWR_SLEEP: usize = 3002;
-    const IDM_PWR_RESTART: usize = 3003;
-    const IDM_PWR_SHUTDOWN: usize = 3004;
+    const IDM_PWR_HIBERNATE: usize = 3003;
+    const IDM_PWR_RESTART: usize = 3004;
+    const IDM_PWR_SHUTDOWN: usize = 3005;
 
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE: &str = "RustStart";
@@ -1528,6 +1564,21 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                 SystemAction::Sleep => {
                     SetSuspendState(0, 0, 0);
                 }
+                SystemAction::Hibernate => {
+                    if SetSuspendState(1, 0, 0) == 0 {
+                        let verb = to_wide("open");
+                        let exe = to_wide("shutdown.exe");
+                        let args = to_wide("/h");
+                        ShellExecuteW(
+                            null_mut(),
+                            verb.as_ptr(),
+                            exe.as_ptr(),
+                            args.as_ptr(),
+                            null(),
+                            SW_HIDE,
+                        );
+                    }
+                }
                 SystemAction::Restart => {
                     let msg = to_wide("Restart Windows now?");
                     let cap = to_wide("RustStart");
@@ -1608,16 +1659,31 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
         let Some((hwnd, edit_hwnd, x, y, w, h)) = with_app(|a| a.prepare_show()) else {
             return;
         };
+        LAUNCHER_VISIBLE.store(true, Ordering::SeqCst);
         let empty = to_wide("");
         SetWindowTextW(edit_hwnd, empty.as_ptr());
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, 0);
         ShowWindow(hwnd, SW_SHOW);
+        // Reliably take foreground focus even when triggered from WH_KEYBOARD_LL / WH_MOUSE_LL.
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, null_mut())
+        } else {
+            0
+        };
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
         SetFocus(edit_hwnd);
+        if attached {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
         repaint_hwnd_now(hwnd);
     }
 
     unsafe fn hide_launcher_outer() {
+        LAUNCHER_VISIBLE.store(false, Ordering::SeqCst);
         if let Some(hwnd) = with_app(|a| a.prepare_hide()).flatten() {
             ShowWindow(hwnd, SW_HIDE);
             trim_working_set();
@@ -1635,8 +1701,10 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
 
     unsafe fn launch_selected_outer() {
         if let Some((hwnd, target)) = with_app(|a| a.take_launch_selected()).flatten() {
+            LAUNCHER_VISIBLE.store(false, Ordering::SeqCst);
             ShowWindow(hwnd, SW_HIDE);
             execute_launch_target(hwnd, &target);
+            trim_working_set();
         }
     }
 
@@ -1666,18 +1734,20 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
     }
 
     unsafe fn show_power_menu(hwnd: HWND) {
-        with_app(|a| a.suppress_blur = true);
+        set_suppress_blur(true);
         let menu = CreatePopupMenu();
         if !menu.is_null() {
             let l1 = to_wide("Lock");
             let l2 = to_wide("Sleep");
-            let l3 = to_wide("Restart");
-            let l4 = to_wide("Shut Down");
+            let l3 = to_wide("Hibernate");
+            let l4 = to_wide("Restart");
+            let l5 = to_wide("Shut Down");
             AppendMenuW(menu, MF_STRING, IDM_PWR_LOCK, l1.as_ptr());
             AppendMenuW(menu, MF_STRING, IDM_PWR_SLEEP, l2.as_ptr());
+            AppendMenuW(menu, MF_STRING, IDM_PWR_HIBERNATE, l3.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, IDM_PWR_RESTART, l3.as_ptr());
-            AppendMenuW(menu, MF_STRING, IDM_PWR_SHUTDOWN, l4.as_ptr());
+            AppendMenuW(menu, MF_STRING, IDM_PWR_RESTART, l4.as_ptr());
+            AppendMenuW(menu, MF_STRING, IDM_PWR_SHUTDOWN, l5.as_ptr());
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | 0x0100, pt.x, pt.y, 0, hwnd, null()) as usize;
@@ -1685,6 +1755,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
             let act = match cmd {
                 IDM_PWR_LOCK => Some(SystemAction::Lock),
                 IDM_PWR_SLEEP => Some(SystemAction::Sleep),
+                IDM_PWR_HIBERNATE => Some(SystemAction::Hibernate),
                 IDM_PWR_RESTART => Some(SystemAction::Restart),
                 IDM_PWR_SHUTDOWN => Some(SystemAction::Shutdown),
                 _ => None,
@@ -1694,7 +1765,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                 execute_system_action(hwnd, a);
             }
         }
-        with_app(|a| a.suppress_blur = false);
+        set_suppress_blur(false);
     }
 
     unsafe fn draw_launcher(app: &AppRuntime, hdc: HDC, rc: RECT) {
@@ -1966,7 +2037,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
         else {
             return;
         };
-        with_app(|a| a.suppress_blur = true);
+        set_suppress_blur(true);
         let menu = CreatePopupMenu();
         if !menu.is_null() {
             let hdr = to_wide(&format!("RustStart v{VERSION}"));
@@ -2057,7 +2128,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                 repaint_hwnd_now(mh);
             }
         }
-        with_app(|a| a.suppress_blur = false);
+        set_suppress_blur(false);
     }
 
     fn spawn_uninstall_entry(
@@ -2188,7 +2259,7 @@ Start-Process "ms-settings:appsfeatures"
             return;
         };
 
-        with_app(|a| a.suppress_blur = true);
+        set_suppress_blur(true);
         let menu = CreatePopupMenu();
         if !menu.is_null() {
             let l1 = to_wide("Open");
@@ -2237,7 +2308,82 @@ Start-Process "ms-settings:appsfeatures"
                 _ => {}
             }
         }
-        with_app(|a| a.suppress_blur = false);
+        set_suppress_blur(false);
+    }
+
+    unsafe fn handle_nav_key(vk: u16, ctrl: bool) -> bool {
+        if vk == VK_ESCAPE {
+            hide_launcher_outer();
+            return true;
+        }
+        if vk == VK_RETURN {
+            launch_selected_outer();
+            return true;
+        }
+        if !ctrl
+            && (vk == VK_LEFT
+                || vk == VK_RIGHT
+                || vk == VK_DOWN
+                || vk == VK_UP
+                || vk == VK_PRIOR
+                || vk == VK_NEXT)
+        {
+            let main_h = with_app(|a| {
+                if a.ranked.is_empty() {
+                    return null_mut();
+                }
+                let last = a.ranked.len() - 1;
+                let page = a.visible_rows() * GRID_COLS;
+                match vk {
+                    x if x == VK_RIGHT => a.selected = (a.selected + 1).min(last),
+                    x if x == VK_LEFT => a.selected = a.selected.saturating_sub(1),
+                    x if x == VK_DOWN => a.selected = (a.selected + GRID_COLS).min(last),
+                    x if x == VK_UP => a.selected = a.selected.saturating_sub(GRID_COLS),
+                    x if x == VK_NEXT => a.selected = (a.selected + page).min(last),
+                    _ => a.selected = a.selected.saturating_sub(page),
+                }
+                a.ensure_selected_visible();
+                a.hwnd
+            })
+            .unwrap_or(null_mut());
+            repaint_hwnd_now(main_h);
+            return true;
+        }
+        if vk == VK_TAB {
+            let main_h = with_app(|a| {
+                a.tab = match a.tab {
+                    ViewTab::Apps => ViewTab::Games,
+                    ViewTab::Games => ViewTab::SystemTools,
+                    ViewTab::SystemTools => ViewTab::Windows,
+                    ViewTab::Windows => ViewTab::Apps,
+                };
+                a.selected = 0;
+                a.scroll_row = 0;
+                a.rebuild_ranked();
+                a.hwnd
+            })
+            .unwrap_or(null_mut());
+            repaint_hwnd_now(main_h);
+            return true;
+        }
+        if ctrl && (vk == b'P' as u16) {
+            if let Some(h) = with_app(|a| {
+                let sel = a.selected;
+                a.toggle_pin_at(sel)
+            })
+            .flatten()
+            {
+                repaint_hwnd_now(h);
+            }
+            return true;
+        }
+        if vk == VK_F5 {
+            with_app(|a| {
+                spawn_full_index_refresh(a.hwnd, Arc::clone(&a.pending), a.cache_path.clone());
+            });
+            return true;
+        }
+        false
     }
 
     unsafe extern "system" fn edit_subclass_proc(
@@ -2249,88 +2395,7 @@ Start-Process "ms-settings:appsfeatures"
         if msg == WM_KEYDOWN {
             let vk = wp as u16;
             let ctrl = (GetKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0;
-            if vk == VK_ESCAPE {
-                let clear_target = with_app(|a| {
-                    if !a.query.is_empty() {
-                        a.query.clear();
-                        a.selected = 0;
-                        a.scroll_row = 0;
-                        a.rebuild_ranked();
-                        Some((a.hwnd, a.edit_hwnd))
-                    } else {
-                        None
-                    }
-                })
-                .flatten();
-                if let Some((main_h, edit_h)) = clear_target {
-                    let empty = to_wide("");
-                    SetWindowTextW(edit_h, empty.as_ptr());
-                    repaint_hwnd_now(main_h);
-                } else {
-                    hide_launcher_outer();
-                }
-                return 0;
-            }
-            if vk == VK_RETURN {
-                launch_selected_outer();
-                return 0;
-            }
-            let nav_lr = (vk == VK_LEFT || vk == VK_RIGHT)
-                && with_app(|a| a.query.is_empty()).unwrap_or(false);
-            if vk == VK_DOWN || vk == VK_UP || vk == VK_PRIOR || vk == VK_NEXT || nav_lr {
-                let main_h = with_app(|a| {
-                    if a.ranked.is_empty() {
-                        return null_mut();
-                    }
-                    let last = a.ranked.len() - 1;
-                    let page = a.visible_rows() * GRID_COLS;
-                    match vk {
-                        x if x == VK_RIGHT => a.selected = (a.selected + 1).min(last),
-                        x if x == VK_LEFT => a.selected = a.selected.saturating_sub(1),
-                        x if x == VK_DOWN => a.selected = (a.selected + GRID_COLS).min(last),
-                        x if x == VK_UP => a.selected = a.selected.saturating_sub(GRID_COLS),
-                        x if x == VK_NEXT => a.selected = (a.selected + page).min(last),
-                        _ => a.selected = a.selected.saturating_sub(page),
-                    }
-                    a.ensure_selected_visible();
-                    a.hwnd
-                })
-                .unwrap_or(null_mut());
-                repaint_hwnd_now(main_h);
-                return 0;
-            }
-            if vk == VK_TAB {
-                let main_h = with_app(|a| {
-                    a.tab = match a.tab {
-                        ViewTab::Apps => ViewTab::Games,
-                        ViewTab::Games => ViewTab::SystemTools,
-                        ViewTab::SystemTools => ViewTab::Windows,
-                        ViewTab::Windows => ViewTab::Apps,
-                    };
-                    a.selected = 0;
-                    a.scroll_row = 0;
-                    a.rebuild_ranked();
-                    a.hwnd
-                })
-                .unwrap_or(null_mut());
-                repaint_hwnd_now(main_h);
-                return 0;
-            }
-            if ctrl && (vk == b'P' as u16) {
-                if let Some(h) = with_app(|a| {
-                    let sel = a.selected;
-                    a.toggle_pin_at(sel)
-                })
-                .flatten()
-                {
-                    repaint_hwnd_now(h);
-                }
-                return 0;
-            }
-            if vk == VK_F5 {
-                with_app(|a| {
-                    spawn_full_index_refresh(a.hwnd, Arc::clone(&a.pending), a.cache_path.clone());
-                });
+            if handle_nav_key(vk, ctrl) {
                 return 0;
             }
         }
@@ -2357,6 +2422,17 @@ Start-Process "ms-settings:appsfeatures"
             WM_TOGGLE_SHOW => {
                 toggle_launcher_outer();
                 return 0;
+            }
+            WM_HIDE_LAUNCHER => {
+                hide_launcher_outer();
+                return 0;
+            }
+            WM_KEYDOWN => {
+                let vk = wp as u16;
+                let ctrl = (GetKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0;
+                if handle_nav_key(vk, ctrl) {
+                    return 0;
+                }
             }
             WM_APPS_READY => {
                 let need_paint = with_app(|a| {
@@ -2539,7 +2615,12 @@ Start-Process "ms-settings:appsfeatures"
                 .unwrap_or(ClickOutcome::None);
                 match outcome {
                     ClickOutcome::None => {}
-                    ClickOutcome::Repaint => repaint_hwnd_now(hwnd),
+                    ClickOutcome::Repaint => {
+                        if let Some(eh) = with_app(|a| a.edit_hwnd) {
+                            SetFocus(eh);
+                        }
+                        repaint_hwnd_now(hwnd);
+                    }
                     ClickOutcome::LaunchSelected => launch_selected_outer(),
                     ClickOutcome::Footer(kind) => match kind {
                         FooterKind::Files => {

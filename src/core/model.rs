@@ -40,6 +40,7 @@ pub enum SystemAction {
     Terminal,
     Lock,
     Sleep,
+    Hibernate,
     Restart,
     Shutdown,
 }
