@@ -1145,7 +1145,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
             let (ps_apps, lnk_meta, ua_counts) =
                 scan_start_apps_lnk_and_usage_powershell(&lnk_paths);
 
-            let mut entries = Vec::with_capacity(local_entries.len() + ps_apps.len());
+            let mut entries: Vec<AppEntry> = Vec::with_capacity(local_entries.len() + ps_apps.len());
             // Deduplicate identical zero-arg .lnk shortcuts pointing to the exact same .exe
             // (e.g. "TPFanControl" and "Fan Control (TPFanControl)" -> keep cleaner shorter name).
             let mut seen_zero_arg_exe: HashMap<String, usize> = HashMap::new();
