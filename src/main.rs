@@ -161,7 +161,7 @@ fn main() -> ExitCode {
 #[cfg(windows)]
 mod win_app {
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::env;
     use std::ffi::c_void;
     use std::fs;
@@ -722,6 +722,7 @@ mod win_app {
 
     struct LnkMeta {
         target: String,
+        args: String,
         icon: String,
         exists: bool,
     }
@@ -758,10 +759,11 @@ if ($LnkList -and (Test-Path -LiteralPath $LnkList)) {
     try {
       $sc = $ws.CreateShortcut($p)
       $t = [System.Environment]::ExpandEnvironmentVariables([string]$sc.TargetPath)
+      $ar = ([string]$sc.Arguments).Trim()
       $ic = [System.Environment]::ExpandEnvironmentVariables([string]$sc.IconLocation)
       $ex = $true
       if ($t -and -not $t.Contains("%")) { $ex = Test-Path -LiteralPath $t }
-      $lnks[$p.ToLowerInvariant()] = @{ t = $t; i = $ic; e = $ex }
+      $lnks[$p.ToLowerInvariant()] = @{ t = $t; a = $ar; i = $ic; e = $ex }
     } catch {}
   }
 }
@@ -843,7 +845,13 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("")
                     .trim();
-                if name.is_empty() || app_id.is_empty() || is_junk_shortcut(name) {
+                let app_low = app_id.to_ascii_lowercase();
+                if name.is_empty()
+                    || app_id.is_empty()
+                    || is_junk_shortcut(name)
+                    || app_low.starts_with("http://")
+                    || app_low.starts_with("https://")
+                {
                     continue;
                 }
                 let kind = classify_entry_kind(name, "App", Some(app_id));
@@ -869,6 +877,12 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                let args = v
+                    .get("a")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 let icon = v
                     .get("i")
                     .and_then(serde_json::Value::as_str)
@@ -876,7 +890,7 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                     .trim()
                     .to_string();
                 let exists = v.get("e").and_then(serde_json::Value::as_bool).unwrap_or(true);
-                lnk_meta.insert(k.clone(), LnkMeta { target, icon, exists });
+                lnk_meta.insert(k.clone(), LnkMeta { target, args, icon, exists });
             }
         }
 
@@ -1132,7 +1146,12 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                 scan_start_apps_lnk_and_usage_powershell(&lnk_paths);
 
             let mut entries = Vec::with_capacity(local_entries.len() + ps_apps.len());
+            // Deduplicate identical zero-arg .lnk shortcuts pointing to the exact same .exe
+            // (e.g. "TPFanControl" and "Fan Control (TPFanControl)" -> keep cleaner shorter name).
+            let mut seen_zero_arg_exe: HashMap<String, usize> = HashMap::new();
+            let mut dropped_dup_names: HashSet<String> = HashSet::new();
             for mut e in local_entries {
+                let mut zero_arg_target: Option<String> = None;
                 if let LaunchTarget::Shortcut(ref p) = e.launch {
                     if let Some(meta) = lnk_meta.get(&p.to_ascii_lowercase()) {
                         // Drop dead shortcuts whose target .exe was deleted (e.g. old C Battery.lnk)
@@ -1141,6 +1160,28 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                         }
                         let target_opt = (!meta.target.is_empty()).then_some(meta.target.as_str());
                         e.kind = classify_entry_kind(&e.name, &e.subtitle, target_opt);
+
+                        if meta.args.is_empty() && !meta.target.is_empty() {
+                            let tl = meta.target.to_ascii_lowercase();
+                            let fname = tl.rsplit(['\\', '/']).next().unwrap_or("");
+                            let shared_hosts = [
+                                "chrome.exe",
+                                "chrome_proxy.exe",
+                                "msedge.exe",
+                                "msedge_proxy.exe",
+                                "cmd.exe",
+                                "powershell.exe",
+                                "pwsh.exe",
+                                "wt.exe",
+                                "explorer.exe",
+                                "mmc.exe",
+                                "rundll32.exe",
+                                "control.exe",
+                            ];
+                            if tl.ends_with(".exe") && !shared_hosts.contains(&fname) {
+                                zero_arg_target = Some(tl);
+                            }
+                        }
 
                         // Prefer explicit custom IconLocation if valid, otherwise the target .exe directly
                         let custom_icon = if !meta.icon.is_empty() && !meta.icon.starts_with(',') {
@@ -1162,9 +1203,25 @@ $json = @{ apps = $apps; lnks = $lnks; ua = $ua } | ConvertTo-Json -Depth 4 -Com
                         });
                     }
                 }
+                if let Some(tkey) = zero_arg_target {
+                    if let Some(&prev_idx) = seen_zero_arg_exe.get(&tkey) {
+                        if e.name.len() < entries[prev_idx].name.len() {
+                            dropped_dup_names.insert(entries[prev_idx].normalized_name());
+                            entries[prev_idx] = e;
+                        } else {
+                            dropped_dup_names.insert(e.normalized_name());
+                        }
+                        continue;
+                    }
+                    seen_zero_arg_exe.insert(tkey, entries.len());
+                }
                 entries.push(e);
             }
-            entries.extend(ps_apps);
+            entries.extend(
+                ps_apps
+                    .into_iter()
+                    .filter(|e| !dropped_dup_names.contains(&e.normalized_name())),
+            );
             let dedup = deduplicate_entries(entries);
             let _ = save_app_cache(&cache_path, &dedup);
 

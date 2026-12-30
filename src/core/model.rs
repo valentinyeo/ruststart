@@ -105,11 +105,13 @@ pub fn is_junk_shortcut(name: &str) -> bool {
         "faqs",
         "support center",
         "documentation",
+        " on the web",
+        "reset preferences",
     ];
     if bad_substrings.iter().any(|s| lower.contains(s)) {
         return true;
     }
-    lower.ends_with(" help") || lower.ends_with(" website")
+    lower.ends_with(" help") || lower.ends_with(" website") || lower.ends_with(".ini")
 }
 
 /// Classify whether an entry belongs in Apps, Games, Tools, or Windows (inbox apps & Settings).
@@ -202,6 +204,7 @@ pub fn classify_entry_kind(name: &str, folder: &str, target_or_aumid: Option<&st
         "startup",
         "optional",
         "battery charge limit",
+        "tpfancontrol",
     ];
     if tool_folders.iter().any(|f| fl == *f || fl.contains(f)) {
         return EntryKind::SystemTool;
@@ -246,6 +249,8 @@ pub fn classify_entry_kind(name: &str, folder: &str, target_or_aumid: Option<&st
         "git gui",
         "acpiecnl",
         "codex usage monitor",
+        "tpfancontrol",
+        "fan control",
     ];
     if nl == "run"
         || nl == "services"
@@ -649,6 +654,9 @@ mod tests {
         assert!(is_junk_shortcut("Git Release Notes"));
         assert!(is_junk_shortcut("Python 3.14 Module Docs (64-bit)"));
         assert!(is_junk_shortcut("Steam Support Center"));
+        assert!(is_junk_shortcut("TPFanControl on the Web"));
+        assert!(is_junk_shortcut("edit TPFancontrol.ini"));
+        assert!(is_junk_shortcut("VLC media player - reset preferences and cache files"));
         assert!(!is_junk_shortcut("RustDictate"));
         assert!(!is_junk_shortcut("1Password"));
     }
@@ -702,6 +710,14 @@ mod tests {
         assert_eq!(
             classify_entry_kind("Notepad++", "All Programs", Some("C:\\Program Files\\Notepad++\\notepad++.exe")),
             EntryKind::App
+        );
+        assert_eq!(
+            classify_entry_kind("TPFanControl", "TPFanControl", Some("C:\\Program Files\\TPFanControl\\TPFanControl.exe")),
+            EntryKind::SystemTool
+        );
+        assert_eq!(
+            classify_entry_kind("Fan Control (TPFanControl)", "Start Menu", Some("C:\\Program Files\\TPFanControl\\TPFanControl.exe")),
+            EntryKind::SystemTool
         );
     }
 

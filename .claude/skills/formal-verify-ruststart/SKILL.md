@@ -24,4 +24,4 @@ python3 .claude/skills/formal-verify-ruststart/scripts/check-mutation.py
 ## Coverage Record
 
 - Files: `src/core/model.rs`, `src/core/search.rs`, `src/core/state.rs`
-- Sync status: verified for v0.4.6 SystemAction::Hibernate + 4-tab EntryKind (Apps, Games, Tools, Windows), pure name-only score_match + score_match_with_keywords, Start11 PopularData usage seeding, Most Used + A-Z sort, and descending score invariant
+- Sync status: verified for v0.4.7 TPFanControl classified as Tools + junk filtering for .ini/on-the-web/reset preferences + SystemAction::Hibernate + 4-tab EntryKind (Apps, Games, Tools, Windows) + descending score invariant
