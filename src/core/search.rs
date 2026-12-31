@@ -102,6 +102,90 @@ pub fn score_match_with_keywords(query: &str, name: &str, keywords: &str) -> Opt
     score_match(query, kw, "").map(|s| (s * 3) / 4)
 }
 
+fn exe_stem_lower(icon_path: Option<&str>) -> String {
+    let Some(ip) = icon_path else {
+        return String::new();
+    };
+    let file = ip
+        .rsplit_once(',')
+        .map(|(fp, _)| fp.trim())
+        .unwrap_or(ip.trim())
+        .trim_matches('"');
+    let fname = file.rsplit(['\\', '/']).next().unwrap_or("");
+    fname
+        .strip_suffix(".exe")
+        .or_else(|| fname.strip_suffix(".EXE"))
+        .unwrap_or(fname)
+        .to_ascii_lowercase()
+}
+
+/// Exact & prefix matching for classic Windows Run command aliases (cmd -> Command Prompt,
+/// pwsh -> PowerShell 7 / Windows PowerShell, regedit -> Registry Editor, calc -> Calculator, etc.).
+fn command_alias_score(query: &str, entry: &AppEntry) -> Option<i32> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let nl = entry.normalized_name();
+    let stem = exe_stem_lower(entry.icon_path.as_deref());
+
+    let mut best: Option<i32> = None;
+    let mut consider = |aliases: &[&str], exact_score: i32, prefix_score: i32| {
+        for &alias in aliases {
+            if q == alias {
+                best = Some(best.map_or(exact_score, |b| b.max(exact_score)));
+            } else if q.len() >= 3 && alias.starts_with(&q) {
+                best = Some(best.map_or(prefix_score, |b| b.max(prefix_score)));
+            }
+        }
+    };
+
+    if nl == "command prompt" {
+        consider(&["cmd", "cmd.exe"], 10_500, 7_000);
+    } else if stem == "pwsh" && nl.starts_with("powershell") {
+        consider(&["pwsh", "pwsh.exe", "powershell"], 10_500, 7_200);
+    } else if nl == "windows powershell" {
+        consider(&["pwsh", "pwsh.exe"], 9_200, 6_500);
+        consider(&["powershell", "powershell.exe"], 10_200, 6_800);
+    } else if nl == "registry editor" {
+        consider(&["regedit", "regedit.exe"], 10_500, 7_000);
+    } else if nl == "calculator" {
+        consider(&["calc", "calc.exe"], 10_500, 7_000);
+    } else if nl == "notepad" {
+        consider(&["notepad.exe"], 10_500, 7_000);
+    } else if nl == "paint" {
+        consider(&["mspaint", "mspaint.exe"], 10_500, 7_000);
+    } else if nl == "task manager" {
+        consider(&["taskmgr", "taskmgr.exe"], 10_500, 7_000);
+    } else if nl == "control panel" {
+        consider(&["control", "control.exe"], 10_500, 7_000);
+    } else if nl == "file explorer" {
+        consider(&["explorer", "explorer.exe"], 10_500, 7_000);
+    } else if nl == "terminal" || nl == "windows terminal" {
+        consider(&["wt", "wt.exe"], 10_500, 7_000);
+    } else if nl == "remote desktop connection" {
+        consider(&["mstsc", "mstsc.exe"], 10_500, 7_000);
+    } else if nl == "system configuration" {
+        consider(&["msconfig", "msconfig.exe"], 10_500, 7_000);
+    } else if nl == "system information" {
+        consider(&["msinfo32", "msinfo32.exe"], 10_500, 7_000);
+    } else if nl == "event viewer" {
+        consider(&["eventvwr", "eventvwr.msc"], 10_500, 7_000);
+    } else if nl == "resource monitor" {
+        consider(&["resmon", "resmon.exe"], 10_500, 7_000);
+    } else if nl == "performance monitor" {
+        consider(&["perfmon", "perfmon.exe"], 10_500, 7_000);
+    } else if nl == "disk cleanup" {
+        consider(&["cleanmgr", "cleanmgr.exe"], 10_500, 7_000);
+    } else if nl == "services" {
+        consider(&["services.msc"], 10_500, 7_000);
+    } else if nl == "add or remove programs" {
+        consider(&["appwiz", "appwiz.cpl"], 10_500, 7_000);
+    }
+
+    best
+}
+
 pub fn rank_entries(
     entries: &[AppEntry],
     query: &str,
@@ -140,8 +224,14 @@ pub fn rank_entries(
                 SortOrder::Alphabetical => 0,
             }
         } else {
-            let Some(m) = score_match_with_keywords(trimmed, &entry.name, &entry.keywords) else {
-                continue;
+            let m = match (
+                command_alias_score(trimmed, entry),
+                score_match_with_keywords(trimmed, &entry.name, &entry.keywords),
+            ) {
+                (Some(a), Some(b)) => a.max(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => continue,
             };
             let pin_boost = if is_pinned { 400 } else { 0 };
             let app_boost = if entry.kind == EntryKind::App { 150 } else { 0 };
@@ -271,6 +361,62 @@ mod tests {
         let rp = rank_entries(&entries, "remove program", &st, ViewTab::Apps, SortOrder::MostUsed);
         assert!(!rp.is_empty());
         assert_eq!(entries[rp[0].index].name, "Add or remove programs");
+    }
+
+    #[test]
+    fn searching_cmd_and_pwsh_ranks_command_prompt_and_powershell_first() {
+        let entries = vec![
+            AppEntry {
+                id: "g:fn".into(),
+                name: "Launch FORTNITE CMD".into(),
+                subtitle: "All Programs".into(),
+                launch: LaunchTarget::Shortcut("C:\\fn.lnk".into()),
+                source: EntrySource::StartMenuCommon,
+                kind: EntryKind::Game,
+                icon_path: None,
+                keywords: String::new(),
+            },
+            AppEntry {
+                id: "t:cmd".into(),
+                name: "Command Prompt".into(),
+                subtitle: "System Tools".into(),
+                launch: LaunchTarget::Shortcut("C:\\cmd.lnk".into()),
+                source: EntrySource::StartMenuUser,
+                kind: EntryKind::SystemTool,
+                icon_path: Some("C:\\Windows\\System32\\cmd.exe,0".into()),
+                keywords: String::new(),
+            },
+            AppEntry {
+                id: "t:pwsh7".into(),
+                name: "PowerShell 7 (x64)".into(),
+                subtitle: "PowerShell".into(),
+                launch: LaunchTarget::Shortcut("C:\\pwsh.lnk".into()),
+                source: EntrySource::StartMenuCommon,
+                kind: EntryKind::SystemTool,
+                icon_path: Some("C:\\Program Files\\PowerShell\\7\\pwsh.exe".into()),
+                keywords: String::new(),
+            },
+            AppEntry {
+                id: "t:winps".into(),
+                name: "Windows PowerShell".into(),
+                subtitle: "Windows PowerShell".into(),
+                launch: LaunchTarget::Shortcut("C:\\ps.lnk".into()),
+                source: EntrySource::StartMenuUser,
+                kind: EntryKind::SystemTool,
+                icon_path: Some("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe,0".into()),
+                keywords: String::new(),
+            },
+        ];
+        let st = LauncherState::default();
+
+        let cmd_res = rank_entries(&entries, "cmd", &st, ViewTab::Apps, SortOrder::MostUsed);
+        assert!(!cmd_res.is_empty());
+        assert_eq!(entries[cmd_res[0].index].name, "Command Prompt");
+
+        let pwsh_res = rank_entries(&entries, "pwsh", &st, ViewTab::Apps, SortOrder::MostUsed);
+        assert_eq!(pwsh_res.len(), 2);
+        assert_eq!(entries[pwsh_res[0].index].name, "PowerShell 7 (x64)");
+        assert_eq!(entries[pwsh_res[1].index].name, "Windows PowerShell");
     }
 
     #[test]

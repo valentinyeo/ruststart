@@ -24,4 +24,4 @@ python3 .claude/skills/formal-verify-ruststart/scripts/check-mutation.py
 ## Coverage Record
 
 - Files: `src/core/model.rs`, `src/core/search.rs`, `src/core/state.rs`
-- Sync status: verified for v0.4.9 EntrySource::Desktop priority ordering, FarmVille/Zynga/ViceLauncher/ArtCraft classified under Games, TPFanControl in Tools, junk filtering, SystemAction::Hibernate, 4-tab EntryKind, and descending score invariant
+- Sync status: verified for v0.4.10 Windows Run command aliases (cmd -> Command Prompt, pwsh -> PowerShell 7 / Windows PowerShell, regedit/calc/taskmgr/wt/mstsc), EntrySource::Desktop, 4-tab EntryKind, and descending score invariant
